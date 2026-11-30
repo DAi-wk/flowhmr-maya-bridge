@@ -106,7 +106,7 @@ class SpineIK:
         self.ik_ends = tuple(namespace + "IKX" + name for name in endpoints)
         self._validated = False
 
-    def _validate(self):
+    def validate(self):
         # Existing animation has already been detached by character.apply at this point.
         for node in self.controls:
             for name in ("translate", "rotate"):
@@ -118,7 +118,7 @@ class SpineIK:
 
     def match(self):
         if not self._validated:
-            self._validate()
+            self.validate()
         pose = _SpinePose(self.joints)
         last = len(self.primary) - 1
         samples = [pose.sample(index / last) for index in range(last + 1)]

@@ -25,7 +25,7 @@
    ```
 
    改完程式後，最保險的做法是重開 Maya 再載入一次。
-3. 測試連線和套用需要 FlowHMR 桌面版和 Maya 在同一台電腦上執行。只改 `mapping.py` 或 `client.py` 的話，跑下面的測試就夠了。
+3. 測試連線和套用需要 FlowHMR 桌面版和 Maya 在同一台電腦上執行。只改 `mapping.py`、`client.py` 或 `bake_settings.py` 的話，跑下面的測試就夠了。
 
 ## 測試
 
@@ -35,6 +35,7 @@
 python -I tests/test_automap.py -v
 python -I tests/test_mapping.py -v
 python -I tests/test_client.py -v
+python -I tests/test_bake_settings.py -v
 ```
 
 `test_client.py` 在 FlowHMR 沒開時會略過連線的部分。
@@ -48,7 +49,7 @@ python -I tests/test_client.py -v
 ## 設計原則
 
 - **不修改 FlowHMR。** Bridge 只透過 FlowHMR 桌面版的本機 API 讀資料。`client.py` 只連 127.0.0.1，不改動 FlowHMR 的任務或設定；唯一的 POST 只是取得讀取用的 ticket。原始動作模式會用 Node.js 執行安裝版的 FlowHMR 預覽程式，但不改它的檔案。
-- **不依賴 Maya 的模組維持不依賴。** `client.py` 和 `mapping.py` 不能 import `maya`，測試才能在 Maya 外面跑。
+- **不依賴 Maya 的模組維持不依賴。** `client.py`、`mapping.py` 和 `bake_settings.py` 不能 import `maya`，測試才能在 Maya 外面跑。
 - **失敗時要清乾淨。** 套用途中任何一步失敗，都要回到套用前的狀態：刪掉匯入的節點、約束、這次新增的 key 和動畫層，接回原本的動畫，還原幀率。新增的套用步驟也要納入清理。
 - **結果放在新的動畫層。** 不直接覆蓋使用者的動畫。把新的動畫層靜音，就要回到套用前的結果。
 - **不要在執行中的 Maya 切換 evaluation manager 的模式**（例如 `cmds.evaluationManager(mode='off')`），實測會讓 Maya 當掉。

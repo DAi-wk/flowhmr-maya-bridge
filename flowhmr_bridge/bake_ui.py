@@ -16,8 +16,9 @@ _GLOBAL_SLOTS = {limb: slot for slot, limb in GLOBAL_LIMBS.items()}
 _GLOBAL_LABELS = {
     "head": "頭部",
     "neck": "頸部",
-    "shoulder_R": "右手腕",
-    "shoulder_L": "左手腕",
+    # FKShoulder.Global sets the rotation space of the whole FK arm, not of the wrist.
+    "shoulder_R": "右肩",
+    "shoulder_L": "左肩",
     "hip_R": "右臀部",
     "hip_L": "左臀部",
 }

@@ -355,7 +355,8 @@ def _ik_switches(namespace, modes):
         if mode != "ik":
             continue
         plug = f"{namespace}{bake_options.SWITCH_CONTROLS[region]}.FKIKBlend"
-        if generic.rig_driven(plug):
+        # rig_driven is False for a missing plug, which would only fail at the setAttr after the bake.
+        if not cmds.objExists(plug) or generic.rig_driven(plug):
             raise ApplyError(f"{bake_options.MODE_LABELS[region]}無法切到 IK，請確認 {plug} 存在且可寫入。")
         switches[plug] = 10.0
     return switches
@@ -598,7 +599,9 @@ def apply(main, fbx=None, target_unit=None, log=print, on_connected=None, on_bak
                 end_control, pole = f"{namespace}IK{limb.title()}_{side}", f"{namespace}Pole{limb.title()}_{side}"
                 if not all(f"{control}.translate{axis}" in plugs for control in (end_control, pole) for axis in "XYZ"):
                     raise ApplyError(f"{bake_options.LIMB_LABELS[region]}缺少可烘焙的 IK 末端或 Pole Vector 位移通道。")
-        ik_count = sum(1 for _, control, _ in ik_ends if control in kinds) + len(pole_constraints)
+        if spine:
+            spine.validate()  # a locked spine IK channel should stop the apply before the bake, not after it
+        ik_count =sum(1 for _, control, _ in ik_ends if control in kinds) + len(pole_constraints)
         cmds.currentTime(start, edit=True, update=True)
         driven = sorted({joint for joint, control, _ in found if control in kinds})
         check = compare(namespace, joints, driven, _check_frames(start, end))
