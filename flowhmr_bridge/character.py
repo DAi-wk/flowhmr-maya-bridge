@@ -7,8 +7,8 @@ the final pose of every deformation joint, so nothing is solved here: each FK co
 joint in the imported export with the offset the two have in the rig's build pose, and the result
 is baked onto a new override animation layer.
 
-Arms, legs and spine are left in FK (FKIKBlend 0). Only FK reproduces the export exactly: an IK
-elbow or knee bends around one axis, while the exported joints may also twist.
+Arms, legs and spine default to FK. The raw preview can also bake selected chains in IK.
+An IK elbow or knee bends around one axis, while the exported joints may also twist.
 
     from flowhmr_bridge import character
     character.apply("Main", "path/to/job_retarget_fbx_skeleton.fbx")
@@ -22,10 +22,12 @@ import traceback
 from pathlib import Path
 
 import maya.api.OpenMaya as om
+import maya.api.OpenMayaAnim as oma
 import maya.cmds as cmds
 import maya.mel as mel
 
 from . import adv
+from . import bake_settings as bake_options
 from . import generic
 from . import hinge
 from . import layers
@@ -317,6 +319,48 @@ def fk_holds(namespace):
     return holds
 
 
+def global_plugs(namespace):
+    """Available rotation space settings on this ADV rig."""
+    plugs = {}
+    for region, controls in bake_options.GLOBAL_CONTROLS.items():
+        for control in controls:
+            plug = f"{namespace}{control}.Global"
+            if cmds.objExists(plug):
+                plugs[region] = plug
+                break
+    return plugs
+
+
+def _global_holds(namespace, settings, log):
+    plugs = global_plugs(namespace)
+    holds = {}
+    for region, value in settings["globals"].items():
+        limb = bake_options.GLOBAL_LIMBS.get(region)
+        if value is None or settings["modes"].get(limb) == "ik":
+            continue
+        plug = plugs.get(region)
+        if plug is None:
+            name = bake_options.GLOBAL_CONTROLS[region][0]
+            log(f"找不到 {namespace}{name}.Global，略過這個 Global 設定。")
+            continue
+        if generic.rig_driven(plug):
+            raise ApplyError(f"{plug} 已鎖定或由 rig 驅動，無法套用所選的 Global 值。")
+        holds[plug] = value
+    return holds
+
+
+def _ik_switches(namespace, modes):
+    switches = {}
+    for region, mode in modes.items():
+        if mode != "ik":
+            continue
+        plug = f"{namespace}{bake_options.SWITCH_CONTROLS[region]}.FKIKBlend"
+        if generic.rig_driven(plug):
+            raise ApplyError(f"{bake_options.MODE_LABELS[region]}無法切到 IK，請確認 {plug} 存在且可寫入。")
+        switches[plug] = 10.0
+    return switches
+
+
 def connect(namespace, joints, found):
     """Constrain each control to a transform that sits on the rig joint at the build pose, then
     hand that transform to the exported joint. The constraints keep the build-pose offset between
@@ -360,29 +404,69 @@ def _constraints():
 
 ARM_TWIST = re.compile(r"(Shoulder|Elbow)(Part\d+)?_[LR]")
 LEG_TWIST = re.compile(r"(Hip|Knee)(Part\d+)?_[LR]")
-ADV_LIMBS = {"arm": (("Shoulder", "Elbow", "Wrist"), ("左臂", "右臂")), "leg": (("Hip", "Knee", "Ankle"), ("左腿", "右腿"))}
+ADV_LIMBS = {"arm": ("Shoulder", "Elbow", "Wrist"), "leg": ("Hip", "Knee", "Ankle")}
 
 
-def clean_limbs(namespace, frames, log, limbs):
-    """Z-only FK elbows and/or knees after the bake (hinge.clean_baked, ``limbs`` from "arm",
-    "leg"). The FKX joints are the positions kept: with the limb in FK they carry the skin joints."""
+def clean_limbs(namespace, frames, log, sides):
+    """Keep the selected FK elbows and knees on Z, using the FKX positions."""
     chains = []
-    for limb in limbs:
-        names, labels = ADV_LIMBS[limb]
-        for side, label in zip(("L", "R"), labels):
-            controls = tuple(f"{namespace}FK{j}_{side}" for j in names)
-            joints = tuple(f"{namespace}FKX{j}_{side}" for j in names)
-            if not all(cmds.objExists(n) for n in joints):
-                joints = tuple(f"{namespace}{j}_{side}" for j in names)
-            problem = hinge.usable(controls) or next((f"找不到 {j}" for j in joints if not cmds.objExists(j)), None)
-            if problem:
-                log(f"{label}不能改成{hinge.LIMBS[limb][0]}只轉單軸：{problem}")
-                continue
-            chains.append((label, limb, controls, joints))
+    for region in sides:
+        limb, side = region.split("_")
+        names = ADV_LIMBS[limb]
+        label = bake_options.LIMB_LABELS[region]
+        controls = tuple(f"{namespace}FK{j}_{side}" for j in names)
+        joints = tuple(f"{namespace}FKX{j}_{side}" for j in names)
+        if not all(cmds.objExists(n) for n in joints):
+            joints = tuple(f"{namespace}{j}_{side}" for j in names)
+        problem = hinge.usable(controls) or next((f"找不到 {j}" for j in joints if not cmds.objExists(j)), None)
+        if problem:
+            log(f"{label}不能改成{hinge.LIMBS[limb][0]}只轉單軸：{problem}")
+            continue
+        chains.append((label, limb, controls, joints))
     report = hinge.clean_baked(chains, frames, axis="z")  # ADV elbows and knees bend on Z
     if report:
         log(hinge.describe(report))
     return report
+
+
+def _bake_spine(spine, frames, new_curves):
+    """Sample each matched spine pose while the FK source is still driving the rig."""
+    plugs = [p for control in spine.controls for p in generic._channels(control, "parent")]
+    if not plugs:
+        raise ApplyError("脊椎 IK 控制器沒有可烘焙的位移或旋轉通道。")
+    samples = {}
+    for plug in plugs:
+        selection = om.MSelectionList()
+        selection.add(plug)
+        mplug = selection.getPlug(0)
+        curve_type = oma.MFnAnimCurve.kAnimCurveTA if ".rotate" in plug else oma.MFnAnimCurve.kAnimCurveTL
+        samples[plug] = (mplug, curve_type, [])
+    auto_key = cmds.autoKeyframe(q=True, state=True)
+    cmds.autoKeyframe(state=False)
+    try:
+        for frame in frames:
+            cmds.currentTime(frame, edit=True, update=True)
+            spine.match()
+            for mplug, curve_type, values in samples.values():
+                if curve_type == oma.MFnAnimCurve.kAnimCurveTA:
+                    values.append(mplug.asMAngle().asRadians())
+                else:
+                    values.append(mplug.asMDistance().asCentimeters())
+    finally:
+        cmds.autoKeyframe(state=auto_key)
+    times = om.MTimeArray([om.MTime(frame, om.MTime.uiUnit()) for frame in frames])
+    for mplug, curve_type, values in samples.values():
+        curve = oma.MFnAnimCurve()
+        curve.create(mplug, curve_type)
+        new_curves.append(curve.name())
+        curve.addKeys(times, om.MDoubleArray(values), curve.kTangentLinear, curve.kTangentLinear)
+    return plugs
+
+
+def _delete_curves(curves):
+    found = [curve for curve in curves if cmds.objExists(curve)]
+    if found:
+        cmds.delete(found)
 
 
 def _check_frames(start, end, count=6):
@@ -393,13 +477,13 @@ def _check_frames(start, end, count=6):
 
 # ------------------------------------------------------------------ apply
 def apply(main, fbx=None, target_unit=None, log=print, on_connected=None, on_baked=None, overwrite=False,
-          label=None, preview_source=None, z_only=False, z_only_knees=False):
+          label=None, preview_source=None, z_only=False, z_only_knees=False, bake_settings=None):
     """Bake the exported character motion ``fbx`` onto the ADV rig whose Main control is ``main``.
     The result goes on a new override animation layer. Returns a summary dict; the connection
     check (rig joints vs exported joints with the constraints live, before the bake) is in
     ``check``. ``z_only`` / ``z_only_knees``: the FK elbows / knees keep only their Z bend
     (hinge.clean_baked); hands and feet stay, the Micro controls on those bones are left to the
-    rig's own twist."""
+    rig's own twist. Raw mode also accepts per-region bake_settings from the ADV panel."""
     started = time.time()
     rig = adv.inspect_rig(main, overwrite=overwrite)
     if rig["issues"]:
@@ -412,20 +496,37 @@ def apply(main, fbx=None, target_unit=None, log=print, on_connected=None, on_bak
         raise ApplyError(f"場景已有 {CHAR_NS} 節點或舊的角色約束，無法建立這次的暫存目標。")
     if not label:
         label = "SMPL-H" if raw else Path(fbx).stem.replace("_retarget_fbx_skeleton", "").replace("_retarget_fbx_skin", "")
+    try:
+        settings = bake_options.normalized_settings(bake_settings if raw else None, z_only=z_only,
+                                                   z_only_knees=z_only_knees)
+    except ValueError as error:
+        raise ApplyError(str(error)) from error
+    hinged = [region for region, on in settings["z_only"].items() if on and settings["modes"][region] == "fk"]
     extra_weights, biases = {}, {}
     switches = fk_holds(namespace)
+    globals_to_bake = _global_holds(namespace, settings, log)
+    ik_switches = _ik_switches(namespace, settings["modes"])
+    switches.update(dict.fromkeys(ik_switches, 0.0))
+    spine = None
     if raw:
         from .raw import neck_twist_weights, spine_holds, targets
         extra_weights = neck_twist_weights(namespace)
         biases = spine_holds(namespace)
+        if settings["modes"]["spine"] == "ik":
+            from .spine_ik import SpineIK
+            spine = SpineIK(namespace)
     # Some ADV versions expose bias in the Channel Box but mark it non-keyable.
     recorded = adv.controlset_plugs(namespace) + list(extra_weights.values()) + list(biases) + list(switches)
+    recorded.extend(globals_to_bake)
+    if spine:
+        recorded.extend(p for control in spine.controls for p in generic._plugs(control, "parent"))
     prior, prior_animated = layers.underneath(namespace, recorded, layers.sample_times())
     channels = layers.Channels(recorded + list(prior), label=label)
     timing = timing_mod.Timing()
     target = target_unit or timing.unit
     previous_range = layers.range_seconds()
     curves_before = set(cmds.ls(type="animCurve"))
+    spine_curves = []
     layer = None
     source_name = "原始動作預覽" if raw else "角色 FBX"
     log(f"{source_name}：{label} → {main}")
@@ -468,12 +569,18 @@ def apply(main, fbx=None, target_unit=None, log=print, on_connected=None, on_bak
             structure = {"joints": len(joints)}
         else:
             structure = check_structure(namespace, joints, moving)
+        # The preview target uses the bind skeleton. The bake uses the selected FK rotation spaces.
+        for plug, value in globals_to_bake.items():
+            cmds.setAttr(plug, value)
+        holds.update(globals_to_bake)
+        if globals_to_bake:
+            cmds.currentTime(start, edit=True, update=True)
         found, unmapped = pairs(namespace, moving)
         # Micro controls on the rewritten bones would put the preview's twist back.
-        if z_only:
-            correctives = [c for c in correctives if not ARM_TWIST.fullmatch(c[0])]
-        if z_only_knees:
-            correctives = [c for c in correctives if not LEG_TWIST.fullmatch(c[0])]
+        for region in hinged:
+            limb, side = region.split("_")
+            pattern = ARM_TWIST if limb == "arm" else LEG_TWIST
+            correctives = [c for c in correctives if not (c[0].endswith("_" + side) and pattern.fullmatch(c[0]))]
         found.extend(correctives)
         if not any(control == namespace + ROOT_CONTROL for _, control, _ in found):
             raise ApplyError(f"找不到 {ROOT_CONTROL}，或角色 FBX 的 {PELVIS} 沒有動作。")
@@ -485,6 +592,12 @@ def apply(main, fbx=None, target_unit=None, log=print, on_connected=None, on_bak
         pole_constraints, pole_plugs = connect_poles(pole_data, frames, kinds)
         constraints += pole_constraints
         plugs += pole_plugs
+        for region in bake_options.LIMB_LABELS:
+            if settings["modes"][region] == "ik":
+                limb, side = region.split("_")
+                end_control, pole = f"{namespace}IK{limb.title()}_{side}", f"{namespace}Pole{limb.title()}_{side}"
+                if not all(f"{control}.translate{axis}" in plugs for control in (end_control, pole) for axis in "XYZ"):
+                    raise ApplyError(f"{bake_options.LIMB_LABELS[region]}缺少可烘焙的 IK 末端或 Pole Vector 位移通道。")
         ik_count = sum(1 for _, control, _ in ik_ends if control in kinds) + len(pole_constraints)
         cmds.currentTime(start, edit=True, update=True)
         driven = sorted({joint for joint, control, _ in found if control in kinds})
@@ -512,9 +625,15 @@ def apply(main, fbx=None, target_unit=None, log=print, on_connected=None, on_bak
             cmds.refresh(suspend=False)
         cmds.delete(_constraints())
         hinge_report = None
-        limbs = [limb for limb, on in (("arm", z_only), ("leg", z_only_knees)) if on]
-        if limbs:
-            hinge_report = clean_limbs(namespace, frames, log, limbs)
+        if hinged:
+            hinge_report = clean_limbs(namespace, frames, log, hinged)
+        if spine:
+            spine_plugs = _bake_spine(spine, frames, spine_curves)
+            plugs += spine_plugs
+            kinds.update({p.rsplit(".", 1)[0]: "parent" for p in spine_plugs})
+        for plug, value in ik_switches.items():
+            cmds.setAttr(plug, value)
+        holds.update(ik_switches)
         cmds.currentTime(start, edit=True, update=True)
         baked = compare(namespace, joints, driven, _check_frames(start, end))
         log(f"烘焙後：{describe(baked)}")
@@ -527,14 +646,19 @@ def apply(main, fbx=None, target_unit=None, log=print, on_connected=None, on_bak
         log(f"烘焙完成（{time.time() - bake_started:.1f} 秒），修正 {flips} 條 euler 翻轉曲線")
         info = {"namespace": namespace, "mode": "raw" if raw else "character", "rig": main, "label": label, "created": time.time(),
                 "range_seconds": previous_range}
+        if raw and bake_settings is not None:
+            info["bake_settings"] = settings
         layer, layer_curves, unheld = layers.to_layer(channels, plugs, holds, layers.layer_name(namespace, label), info, start)
+        if set(unheld).intersection(globals_to_bake.keys() | ik_switches.keys()):
+            raise ApplyError("無法把所選的 IK 或 Global 設定保存在本次動畫層。")
         if set(unheld).intersection([*extra_weights.values(), *biases]):
             raise ApplyError("無法把分段彎曲與扭轉的設定保存在本次動畫層。")
         if raw:
             baked = compare(namespace, joints, driven, _check_frames(start, end))
             log(f"動畫層和原始動作預覽比：{describe(baked)}")
         remove_character()
-        log(f"已放進動畫層 {layer}（{len(layer_curves)} 條曲線），手腳和脊椎都是 FK。把這個動畫層靜音或刪除，就回到原本的動畫。")
+        modes = "、".join(f"{name} {settings['modes'][region].upper()}" for region, name in bake_options.MODE_LABELS.items())
+        log(f"已放進動畫層 {layer}（{len(layer_curves)} 條曲線）。{modes}。把這個動畫層靜音或刪除，就回到原本的動畫。")
         if unheld:
             log(f"{len(unheld)} 個屬性無法放進動畫層，已直接設成套用時的值：{', '.join(_short(p) for p in unheld[:6])}")
         timing.finish(target)
@@ -553,6 +677,7 @@ def apply(main, fbx=None, target_unit=None, log=print, on_connected=None, on_bak
         problems = []
         for step in (lambda: cmds.delete(_constraints()) if _constraints() else None, remove_character,
                      lambda: layers.remove_layer(layer, restore_range=False) if layer and cmds.objExists(layer) else None,
+                     lambda: _delete_curves(spine_curves),
                      lambda: adv._remove_new_keys(namespace, curves_before), channels.restore, timing.abort):
             try:
                 step()
