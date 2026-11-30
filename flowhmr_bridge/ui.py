@@ -15,6 +15,7 @@ Five modes:
 """
 from __future__ import annotations
 
+import json
 import threading
 import time
 import traceback
@@ -28,7 +29,7 @@ try:
 except ImportError:  # Maya 2024 and earlier
     from PySide2 import QtCore, QtGui, QtWidgets
 
-from . import __version__, adv, character, custom_preview, generic, layers
+from . import __version__, adv, bake_settings, character, custom_preview, generic, layers
 from . import client as client_mod
 from . import timing as timing_mod
 
@@ -40,6 +41,7 @@ OPTION_REFINE = "flowhmrBridgeRefineSpread"
 OPTION_PORT = "flowhmrBridgePort"  # 0 = find it (desktop app, web server, defaults)
 OPTION_Z_ONLY = "flowhmrBridgeZOnlyElbows"
 OPTION_Z_ONLY_KNEES = "flowhmrBridgeZOnlyKnees"
+OPTION_BAKE_SETTINGS = "flowhmrBridgeRawBakeSettings"
 CUSTOM_MODES = ("custom", "custom_hmr")
 PREVIEW_MODES = ("raw", "custom_hmr")  # read the job's SMPL-H stream and run FlowHMR's preview solver
 LEGACY_MODES = ("adv", "custom", "character")
@@ -72,6 +74,16 @@ def _option(name, default):
     return cmds.optionVar(q=name) if cmds.optionVar(exists=name) else default
 
 
+def _load_bake_settings():
+    elbows = bool(_option(OPTION_Z_ONLY, 0))
+    knees = bool(_option(OPTION_Z_ONLY_KNEES, 0))
+    try:
+        saved = json.loads(_option(OPTION_BAKE_SETTINGS, "null"))
+        return bake_settings.normalized_settings(saved, z_only=elbows, z_only_knees=knees)
+    except (TypeError, ValueError):
+        return bake_settings.normalized_settings(z_only=elbows, z_only_knees=knees)
+
+
 class BridgePanel(MayaQWidgetDockableMixin, QtWidgets.QWidget):
     NAME = "FlowHMRBridgePanel"
 
@@ -88,6 +100,7 @@ class BridgePanel(MayaQWidgetDockableMixin, QtWidgets.QWidget):
         self._jobs, self._signature, self._thumbs, self._asked = [], None, {}, set()
         self._polling = self._busy = False
         self.connected = False
+        self._bake_settings = _load_bake_settings()
         self._build()
         self.timer = QtCore.QTimer(self)
         self.timer.timeout.connect(self.poll)
@@ -262,6 +275,10 @@ class BridgePanel(MayaQWidgetDockableMixin, QtWidgets.QWidget):
         self.overwrite_check.toggled.connect(self._update_state)
         layout.addWidget(self.overwrite_check)
 
+        self.bake_settings_button = QtWidgets.QPushButton("人形烘焙設定面板")
+        self.bake_settings_button.clicked.connect(self._open_bake_settings)
+        layout.addWidget(self.bake_settings_button)
+
         rate_form = QtWidgets.QFormLayout()
         self.rate_combo = QtWidgets.QComboBox()
         self.rate_combo.currentIndexChanged.connect(self._update_state)
@@ -300,8 +317,9 @@ class BridgePanel(MayaQWidgetDockableMixin, QtWidgets.QWidget):
         self.adv_box.setVisible(mode not in CUSTOM_MODES)
         self.use_character.setVisible(mode in PREVIEW_MODES)
         self.refine_check.setVisible(mode == "custom_hmr")
-        self.z_only_check.setVisible(mode in PREVIEW_MODES)
-        self.knee_check.setVisible(mode in PREVIEW_MODES)
+        self.z_only_check.setVisible(mode == "custom_hmr")
+        self.knee_check.setVisible(mode == "custom_hmr")
+        self.bake_settings_button.setVisible(mode == "raw")
         # The closed box shows the chosen entry in its own colour too (white, or grey for a legacy mode).
         palette = self.mode_combo.palette()
         color = QtGui.QColor(LEGACY_COLOR if mode in LEGACY_MODES else CURRENT_COLOR)
@@ -319,6 +337,23 @@ class BridgePanel(MayaQWidgetDockableMixin, QtWidgets.QWidget):
         self._apply_mode_visibility()
         self._suggest_character()
         self.refresh_rigs()
+
+    def _open_bake_settings(self):
+        from .bake_ui import BakeSettingsDialog
+
+        if self._busy:
+            return
+        main = self.rig_combo.currentText()
+        prefix = main[: -len("Main")]  # find_rigs returns the namespace followed by Main.
+        plugs = character.global_plugs(prefix) if main else None
+        dialog = BakeSettingsDialog(self._bake_settings, global_plugs=plugs, parent=self)
+        try:
+            result = (dialog.exec if hasattr(dialog, "exec") else dialog.exec_)()
+            if result == QtWidgets.QDialog.Accepted:
+                self._bake_settings = dialog.settings()
+                cmds.optionVar(sv=(OPTION_BAKE_SETTINGS, json.dumps(self._bake_settings)))
+        finally:
+            dialog.deleteLater()
 
     # ------------------------------------------------------------------ character FBX
     def _char_typed(self, *_):
@@ -619,6 +654,7 @@ class BridgePanel(MayaQWidgetDockableMixin, QtWidgets.QWidget):
             blocked = True
         self.notes.setText("\n".join(notes))
         self.notes.setVisible(bool(notes))
+        self.bake_settings_button.setEnabled(not self._busy)
         # The character FBX is a local file: no FlowHMR connection needed.
         self.apply_button.setEnabled(not blocked and (self.connected or character_mode))
 
@@ -656,7 +692,7 @@ class BridgePanel(MayaQWidgetDockableMixin, QtWidgets.QWidget):
                       "z_only_knees": self.knee_check.isChecked()}
         elif self.mode() == "raw":
             target = {"mode": "raw", "main": self.rig_combo.currentText(), "use_character": self.use_character.isChecked(),
-                      "z_only": self.z_only_check.isChecked(), "z_only_knees": self.knee_check.isChecked()}
+                      "bake_settings": self._bake_settings}
         else:
             target = {"mode": "adv", "main": self.rig_combo.currentText()}
             folder = adv.staging_root() / job["id"]
@@ -761,8 +797,8 @@ class BridgePanel(MayaQWidgetDockableMixin, QtWidgets.QWidget):
                                              overwrite=target["overwrite"], label=target["label"])
                 elif target["mode"] == "raw":
                     result = character.apply(target["main"], preview_source=data, target_unit=unit, log=self.log,
-                                             overwrite=target["overwrite"], label=target["label"], z_only=target["z_only"],
-                                             z_only_knees=target["z_only_knees"])
+                                             overwrite=target["overwrite"], label=target["label"],
+                                             bake_settings=target["bake_settings"])
                 else:
                     result = adv.apply(target["main"], data, target_unit=unit, log=self.log,
                                        overwrite=target["overwrite"], label=target["label"])
