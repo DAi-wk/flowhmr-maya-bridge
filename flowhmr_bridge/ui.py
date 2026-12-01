@@ -275,7 +275,7 @@ class BridgePanel(MayaQWidgetDockableMixin, QtWidgets.QWidget):
         self.overwrite_check.toggled.connect(self._update_state)
         layout.addWidget(self.overwrite_check)
 
-        self.bake_settings_button = QtWidgets.QPushButton("人形烘焙設定面板")
+        self.bake_settings_button = QtWidgets.QPushButton("ADV 烘焙設定面板")
         self.bake_settings_button.clicked.connect(self._open_bake_settings)
         layout.addWidget(self.bake_settings_button)
 
@@ -319,7 +319,7 @@ class BridgePanel(MayaQWidgetDockableMixin, QtWidgets.QWidget):
         self.refine_check.setVisible(mode == "custom_hmr")
         self.z_only_check.setVisible(mode == "custom_hmr")
         self.knee_check.setVisible(mode == "custom_hmr")
-        self.bake_settings_button.setVisible(mode == "raw")
+        self.bake_settings_button.setVisible(mode in ("raw", "character"))
         # The closed box shows the chosen entry in its own colour too (white, or grey for a legacy mode).
         palette = self.mode_combo.palette()
         color = QtGui.QColor(LEGACY_COLOR if mode in LEGACY_MODES else CURRENT_COLOR)
@@ -675,6 +675,7 @@ class BridgePanel(MayaQWidgetDockableMixin, QtWidgets.QWidget):
             if not path or not path.is_file():
                 return
             target = {"mode": "character", "main": self.rig_combo.currentText(),
+                      "bake_settings": self._bake_settings,
                       "overwrite": self.overwrite_check.isChecked(),
                       "label": Path(job["filename"]).stem if job and job.get("filename") else None}
             self._busy = True
@@ -794,7 +795,8 @@ class BridgePanel(MayaQWidgetDockableMixin, QtWidgets.QWidget):
                                                   z_only_knees=target["z_only_knees"])
                 elif target["mode"] == "character":
                     result = character.apply(target["main"], data, target_unit=unit, log=self.log,
-                                             overwrite=target["overwrite"], label=target["label"])
+                                             overwrite=target["overwrite"], label=target["label"],
+                                             bake_settings=target["bake_settings"])
                 elif target["mode"] == "raw":
                     result = character.apply(target["main"], preview_source=data, target_unit=unit, log=self.log,
                                              overwrite=target["overwrite"], label=target["label"],

@@ -243,8 +243,7 @@ def pairs(namespace, moving):
 def ik_pairs(namespace, moving):
     """IK controls that follow the FK result, so switching a limb to IK starts from the same pose:
     [(joint, control, kind)] for the IK hand/foot and toe, and [(pole, start, mid, end)] joints.
-    The switches stay at FK; an IK limb bends around one axis, so it keeps the position but not
-    every twist of the export."""
+    An IK limb bends around one axis, so its twist can differ from the export."""
     ends, poles = [], []
     for limb, start, mid, end, toe in IK_LIMBS:
         for side in ("L", "R"):
@@ -484,7 +483,7 @@ def apply(main, fbx=None, target_unit=None, log=print, on_connected=None, on_bak
     check (rig joints vs exported joints with the constraints live, before the bake) is in
     ``check``. ``z_only`` / ``z_only_knees``: the FK elbows / knees keep only their Z bend
     (hinge.clean_baked); hands and feet stay, the Micro controls on those bones are left to the
-    rig's own twist. Raw mode also accepts per-region bake_settings from the ADV panel."""
+    rig's own twist. Both sources accept per-region bake_settings from the ADV panel."""
     started = time.time()
     rig = adv.inspect_rig(main, overwrite=overwrite)
     if rig["issues"]:
@@ -498,7 +497,7 @@ def apply(main, fbx=None, target_unit=None, log=print, on_connected=None, on_bak
     if not label:
         label = "SMPL-H" if raw else Path(fbx).stem.replace("_retarget_fbx_skeleton", "").replace("_retarget_fbx_skin", "")
     try:
-        settings = bake_options.normalized_settings(bake_settings if raw else None, z_only=z_only,
+        settings = bake_options.normalized_settings(bake_settings, z_only=z_only,
                                                    z_only_knees=z_only_knees)
     except ValueError as error:
         raise ApplyError(str(error)) from error
@@ -513,9 +512,9 @@ def apply(main, fbx=None, target_unit=None, log=print, on_connected=None, on_bak
         from .raw import neck_twist_weights, spine_holds, targets
         extra_weights = neck_twist_weights(namespace)
         biases = spine_holds(namespace)
-        if settings["modes"]["spine"] == "ik":
-            from .spine_ik import SpineIK
-            spine = SpineIK(namespace)
+    if settings["modes"]["spine"] == "ik":
+        from .spine_ik import SpineIK
+        spine = SpineIK(namespace)
     # Some ADV versions expose bias in the Channel Box but mark it non-keyable.
     recorded = adv.controlset_plugs(namespace) + list(extra_weights.values()) + list(biases) + list(switches)
     recorded.extend(globals_to_bake)
@@ -569,6 +568,19 @@ def apply(main, fbx=None, target_unit=None, log=print, on_connected=None, on_bak
                     holds[plug] = 0
             structure = {"joints": len(joints)}
         else:
+            # A locally stationary joint still moves in world space when its parent moves.
+            # Bake the full selected chain so IK targets and FK hinge compensation have keys.
+            required = {_short(plug.split(".")[0])[2:] for plug in globals_to_bake}
+            for limb, start_joint, middle, end_joint, toe in IK_LIMBS:
+                for side in ("L", "R"):
+                    region = f"{limb.lower()}_{side}"
+                    ik = settings["modes"][region] == "ik"
+                    if ik or region in hinged:
+                        required.update(f"{name}_{side}" for name in (start_joint, middle, end_joint))
+                        if ik and toe:
+                            required.add(f"{toe}_{side}")
+            for name in required.intersection(joints):
+                moving.setdefault(name, (False, False))
             structure = check_structure(namespace, joints, moving)
         # The preview target uses the bind skeleton. The bake uses the selected FK rotation spaces.
         for plug, value in globals_to_bake.items():
@@ -649,7 +661,7 @@ def apply(main, fbx=None, target_unit=None, log=print, on_connected=None, on_bak
         log(f"烘焙完成（{time.time() - bake_started:.1f} 秒），修正 {flips} 條 euler 翻轉曲線")
         info = {"namespace": namespace, "mode": "raw" if raw else "character", "rig": main, "label": label, "created": time.time(),
                 "range_seconds": previous_range}
-        if raw and bake_settings is not None:
+        if bake_settings is not None:
             info["bake_settings"] = settings
         layer, layer_curves, unheld = layers.to_layer(channels, plugs, holds, layers.layer_name(namespace, label), info, start)
         if set(unheld).intersection(globals_to_bake.keys() | ik_switches.keys()):

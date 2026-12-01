@@ -253,7 +253,7 @@ class BakeSettingsDialog(QtWidgets.QDialog):
     def __init__(self, settings, global_plugs=None, parent=None):
         super().__init__(parent)
         self.setObjectName("humanoidBakeDialog")
-        self.setWindowTitle("人形烘焙設定面板")
+        self.setWindowTitle("ADV 烘焙設定面板")
         self.setStyleSheet(_STYLE)
         self.resize(930, 615)
 
@@ -267,7 +267,7 @@ class BakeSettingsDialog(QtWidgets.QDialog):
         stripe.setObjectName("titleStripe")
         stripe.setFixedSize(3, 24)
         header.addWidget(stripe)
-        header.addWidget(_label("人形烘焙設定面板", "dialogTitle"), stretch=1)
+        header.addWidget(_label("ADV 烘焙設定面板", "dialogTitle"), stretch=1)
         layout.addLayout(header)
 
         content = QtWidgets.QHBoxLayout()
