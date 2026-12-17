@@ -13,24 +13,21 @@ import maya.api.OpenMaya as om
 import maya.api.OpenMayaAnim as oma
 import maya.cmds as cmds
 
-from . import character, layers
+from . import bake_settings, character, layers
 from .adv import ApplyError
 
 
-def _foot_geometry(ankles, index):
-    """Rest vertices under foot influences, in the triangle-corner order used by FBX geometry."""
-    feet = [path for path in index if any(path == ankle or path.startswith(ankle + "|") for ankle in ankles)]
+def foot_vertices(feet):
+    """Visible skin vertices affected by the specified full joint paths."""
     clusters = {}
     for path in feet:
         for cluster in cmds.listConnections(path + ".worldMatrix[0]", s=False, d=True, type="skinCluster") or []:
             clusters.setdefault(cluster, set()).add(path)
-    geometry = {"positions": [], "joints": [], "weights": [], "corners": []}
     for cluster, influences in clusters.items():
         selection = om.MSelectionList()
         selection.add(cluster)
         skin = oma.MFnSkinCluster(selection.getDependNode(0))
         bones = skin.influenceObjects()
-        ids = [index.get(b.fullPathName(), -1) for b in bones]
         vertices = {}
         for bone in bones:
             if bone.fullPathName() not in influences:
@@ -40,6 +37,16 @@ def _foot_geometry(ankles, index):
                 mesh, component = selected.getComponent(i)
                 if mesh.hasFn(om.MFn.kMesh) and mesh.isVisible():
                     vertices.setdefault(mesh.fullPathName(), set()).update(om.MFnSingleIndexedComponent(component).getElements())
+        yield skin, bones, vertices
+
+
+def _foot_geometry(ankles, index):
+    """Rest vertices under foot influences, in the triangle-corner order used by FBX geometry."""
+    feet = [path for path in index if any(path == ankle or path.startswith(ankle + "|") for ankle in ankles)]
+    geometry = {"positions": [], "joints": [], "weights": [], "corners": []}
+    selection = om.MSelectionList()
+    for skin, bones, vertices in foot_vertices(feet):
+        ids = [index.get(b.fullPathName(), -1) for b in bones]
         for path, vertex_ids in vertices.items():
             selection.clear()
             selection.add(path)
@@ -261,7 +268,55 @@ def neck_twist_weights(namespace):
     return found
 
 
-def targets(namespace, source, log):
+def limb_twist_holds(namespace, settings, fit_ik=None):
+    """Match rigid preview segments only on ADV's weight-minus-one chains."""
+    groups = {}
+    for side in ("L", "R"):
+        for base, limb in (("Shoulder", "arm"), ("Elbow", "arm"), ("Hip", "leg"), ("Knee", "leg")):
+            region = f"{limb}_{side}"
+            weight = (fit_ik or {}).get(region, 0)
+            if (settings["modes"].get(region) != "fk" and not weight) or (settings["z_only"].get(region) and weight < 10):
+                continue
+            name = f"{base}_{side}"
+            output = settings.get("output")
+            if output:
+                part = bake_settings.control_part(name)
+                profile = output.get("part_channels", {}).get(part, output)
+                if part not in output["regions"] or not all("rotate" + axis in profile["channels"] for axis in "XYZ"):
+                    continue
+            parts = cmds.ls(f"{namespace}{base}Part*_{side}", type="joint") or []
+            parts = [character._short(p) for p in parts if re.fullmatch(base + r"Part\d+_" + side, character._short(p))]
+            if not parts:
+                continue
+            pre = namespace + "twistPreMultAdd" + name
+            if not cmds.objExists(pre + ".input1D") or cmds.getAttr(pre + ".operation") != 1:
+                continue
+            offset = pre + ".input1D[1]"
+            if (cmds.getAttr(pre + ".input1D", multiIndices=True) != [0, 1]
+                    or cmds.connectionInfo(offset, isDestination=True) or cmds.getAttr(offset) != -1):
+                continue
+            # The main joint applies (weight - 1) * twist, each Part applies
+            # weight * twist. Neutralize both stages together or neither.
+            group = {}
+            for bone in [name, *parts]:
+                plug = namespace + bone + ".twistAmount"
+                multiplier = namespace + "twistAmountDivide" + bone + ".input2"
+                if (not cmds.objExists(multiplier) or not layers._layerable(plug)
+                        or cmds.objExists(namespace + "Micro" + bone)
+                        or (bone != name and cmds.objExists(namespace + "FK" + bone))):
+                    break
+                if bone == name:
+                    if not cmds.isConnected(plug, pre + ".input1D[0]") or not cmds.isConnected(pre + ".output1D", multiplier):
+                        break
+                elif not cmds.isConnected(plug, multiplier):
+                    break
+                group[plug] = 1.0 if bone == name else 0.0
+            else:
+                groups[name] = group
+    return groups
+
+
+def targets(namespace, source, log, twist_groups=None, cards=None):
     saved = source["model"] is not None
     skeleton = None if saved else _scene_skeleton(namespace)
     if saved:
@@ -278,16 +333,21 @@ def targets(namespace, source, log):
             micro[name[5:]] = control
         elif re.fullmatch(r"FK\w+Part\d+_\w+", name) and cmds.objExists(namespace + name[2:]):
             fk_parts[name[2:]] = control
-    tracks, samples = _solve(source, skeleton, sorted(micro.keys() | fk_parts.keys()))
+    helpers = {character._short(p.split(".")[0]) for group in (twist_groups or {}).values() for p in group}
+    helpers = sorted(micro.keys() | fk_parts.keys() | helpers)
+    if cards:
+        tracks, samples = cards.solve(_solve, skeleton, helpers)
+    else:
+        tracks, samples = _solve(source, skeleton, helpers)
     try:
         _check_target(namespace, tracks)
     except ApplyError as error:
         if not saved:
             raise
         raise ApplyError(f"{error} HMR 為這個人物儲存的預覽角色（{source['model_name']}）不是這個 rig 的蒙皮骨架。"
-                         "請在 HMR 改用這個 rig 的蒙皮 FBX 並儲存，或取消勾選「使用 HMR 已儲存的角色設定」"
+                         "請在 HMR 改用這個 rig 的蒙皮 FBX 並儲存，或取消勾選「使用HMR已儲存的角色重定向設定」"
                          "（HMR 的校正值就不會套用）。") from None
-    joints, moving = _key_targets(tracks["records"], samples, source["meta"]["frames"])
+    joints, moving = _key_targets(tracks["records"], samples, len(cards.rows) if cards else source["meta"]["frames"])
     correctives = [(name, micro[name], "orient") for name in joints if name in micro]
     correctives += [(name, fk_parts[name], "orient") for name in joints if name not in moving and name in fk_parts]
     return joints, moving, correctives

@@ -302,9 +302,9 @@ def inspect_rig(main, overwrite=False):
     result["animated"] = animated_controls(namespace)
     if result["animated"] and not overwrite:
         result["issues"].append(
-            f"有 {len(result['animated'])} 個控制器已經有動畫。要疊上 FlowHMR 的動作，請勾選「rig 已有動畫時也套用」。")
+            f"有 {len(result['animated'])} 個控制器已經有動畫。請勾選「rig 已有動畫時也套用」。")
     elif result["animated"]:
-        result["notes"].append(f"{len(result['animated'])} 個控制器已經有動畫：FlowHMR 的動作會放在新的動畫層，原動畫保留在下層。")
+        result["notes"].append(f"{len(result['animated'])} 個控制器已有動畫。")
     for node in backups(namespace):
         result["notes"].append(f"場景中有舊版的覆蓋備份：{node}（可用「還原」按鈕找回）。")
     return result
@@ -587,7 +587,7 @@ def _restore_adv_ui(previous):
 
 # ------------------------------------------------------------------ apply
 def apply(main, fbx, target_unit=None, build_pose=True, log=print, on_connected=None, on_baked=None,
-          overwrite=False, label=None):
+          overwrite=False, label=None, staging=False):
     """Connect, bake, euler-filter, move the keys onto a new override animation layer and set
     the frame rate. Returns a summary dict.
 
@@ -689,8 +689,9 @@ def apply(main, fbx, target_unit=None, build_pose=True, log=print, on_connected=
         info = {"namespace": namespace, "mode": "adv", "rig": main, "label": label, "created": time.time(),
                 "range_seconds": previous_range}
         layer, layer_curves, unheld = layers.to_layer(channels, baked, {}, layers.layer_name(namespace, label), info,
-                                                      bake_range[0])
-        log(f"已放進動畫層 {layer}（{len(layer_curves)} 條曲線）。把這個動畫層靜音或刪除，就回到原本的動畫。")
+                                                      bake_range[0], staging=staging)
+        if not staging:
+            log(f"已放進動畫層 {layer}（{len(layer_curves)} 條曲線）。把這個動畫層靜音或刪除，就回到原本的動畫。")
         if unheld:
             notes.append(f"{len(unheld)} 個屬性無法放進動畫層，已直接設成套用時的值：{', '.join(p.split(':')[-1] for p in unheld[:6])}")
 

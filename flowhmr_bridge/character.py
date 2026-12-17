@@ -20,6 +20,7 @@ import re
 import time
 import traceback
 from pathlib import Path
+from typing import NamedTuple
 
 import maya.api.OpenMaya as om
 import maya.api.OpenMayaAnim as oma
@@ -156,7 +157,9 @@ def _rotation(matrix):
 
 def _angle(a, b):
     d = a * b.inverse()
-    return math.degrees(2 * math.acos(min(1.0, abs(d.w))))
+    # Near a perfect match acos(w) loses precision and may report a false zero.
+    sine = math.sqrt(d.x*d.x + d.y*d.y + d.z*d.z)
+    return math.degrees(2 * math.atan2(sine, abs(d.w)))
 
 
 def split_joints(namespace, names):
@@ -194,7 +197,7 @@ def compare(namespace, joints, names, frames):
 
     def worst(values, group):
         name = max(group, key=values.get) if group else None
-        return (round(values[name], 3) if name else 0.0), name
+        return (round(values[name], 6) if name else 0.0), name
 
     result = {"frames": len(frames), "split_joints": split}
     result["cm"], result["cm_joint"] = worst(cm, names)
@@ -204,8 +207,8 @@ def compare(namespace, joints, names, frames):
 
 
 def describe(check):
-    text = (f"關節位置最大差 {check['cm']} cm（{check['cm_joint']}），"
-            f"旋轉最大差 {check['deg']}°（{check['deg_joint']}）")
+    text = (f"關節位置最大差 {check['cm']:.6f} cm（{check['cm_joint']}），"
+            f"旋轉最大差 {check['deg']:.6f}°（{check['deg_joint']}）")
     if check["split_joints"]:
         text += (f"；{len(check['split_joints'])} 個有分段關節的骨頭（{', '.join(check['split_joints'][:4])}…）"
                  f"由 rig 自己把扭轉／彎曲分散到 Part 關節，最大差 {check['split_deg']}°")
@@ -260,7 +263,7 @@ def ik_pairs(namespace, moving):
     return ends, poles
 
 
-def pole_points(namespace, joints, pole, start, mid, end, frames):
+def pole_points(namespace, joints, pole, start, mid, end, frames, precise=False):
     """Pole positions per frame from the exported limb, as generic.pole_locator does for the
     source skeleton: on the side the elbow/knee bends towards, and the rig's own rest direction
     carried by the upper bone while the limb is nearly straight. The rest data comes from the rig
@@ -280,7 +283,10 @@ def pole_points(namespace, joints, pole, start, mid, end, frames):
         along = ((pm - ps) * line) / (line * line) if line.length() > 1e-6 else 0.0
         bend = pm - (ps + line * along)
         carried = (local * generic._rotation(m_start)).normal()
-        weight = min(1.0, max(0.0, (bend.length() / length - 0.03) / 0.07)) if length > 1e-6 else 0.0
+        # Sparse poses can use the measured bend plane closer to extension.
+        # Keep the wider noise guard for continuous motion.
+        low, span = (.002, .008) if precise else (.03, .07)
+        weight = min(1.0, max(0.0, (bend.length() / length - low) / span)) if length > 1e-6 else 0.0
         direction = carried * (1.0 - weight) + (bend.normal() * weight if bend.length() > 1e-6 else carried * weight)
         if direction.length() < 1e-6:
             direction = carried
@@ -330,12 +336,12 @@ def global_plugs(namespace):
     return plugs
 
 
-def _global_holds(namespace, settings, log):
+def _global_holds(namespace, settings, log, weights):
     plugs = global_plugs(namespace)
     holds = {}
     for region, value in settings["globals"].items():
         limb = bake_options.GLOBAL_LIMBS.get(region)
-        if value is None or settings["modes"].get(limb) == "ik":
+        if value is None or weights.get(limb) == 10:
             continue
         plug = plugs.get(region)
         if plug is None:
@@ -348,16 +354,16 @@ def _global_holds(namespace, settings, log):
     return holds
 
 
-def _ik_switches(namespace, modes):
+def _ik_switches(namespace, weights):
     switches = {}
-    for region, mode in modes.items():
-        if mode != "ik":
+    for region, weight in weights.items():
+        if weight == 0:
             continue
         plug = f"{namespace}{bake_options.SWITCH_CONTROLS[region]}.FKIKBlend"
         # rig_driven is False for a missing plug, which would only fail at the setAttr after the bake.
         if not cmds.objExists(plug) or generic.rig_driven(plug):
             raise ApplyError(f"{bake_options.MODE_LABELS[region]}無法切到 IK，請確認 {plug} 存在且可寫入。")
-        switches[plug] = 10.0
+        switches[plug] = weight
     return switches
 
 
@@ -476,15 +482,156 @@ def _check_frames(start, end, count=6):
 
 
 # ------------------------------------------------------------------ apply
+class BakeRange(NamedTuple):
+    start: int
+    end: int
+    first: int
+    last: float
+    policy: str
+
+    def key_time(self, offset):
+        # The staged curves are indexed by sample. Only the target plan sets their timing.
+        if not offset:
+            return self.first
+        if offset == self.end - self.start:
+            return self.last
+        return self.first + (self.last - self.first) * offset / (self.end - self.start)
+
+    @property
+    def guards(self):
+        frames = []
+        if self.policy in ("previous", "both"):
+            frames.append(self.first - 1)
+        if self.policy in ("next", "both"):
+            frames.append(self.last + 1)
+        return frames
+
+    def guarded_span(self, bounds):
+        frames = [self.first, self.last]
+        frames.extend(frame for frame in self.guards if bounds[0] <= frame <= bounds[1])
+        return min(frames), max(frames)
+
+
+def range_plan(rows, fps, automatic=False, source_fps=30.0):
+    if not all(math.isfinite(rate) and rate > 0 for rate in (fps, source_fps)):
+        raise ApplyError("動捕與 Maya 幀率必須大於零。")
+    if not rows:
+        raise ApplyError("請至少新增一段動捕範圍。")
+    plan = []
+    for index, (start, end, first, policy) in enumerate(rows, 1):
+        if any(type(value) is not int for value in (start, end, first)) or end < start:
+            raise ApplyError(f"第 {index} 段請使用整數幀，結束幀須大於或等於起始幀。")
+        if policy not in ("current", "previous", "next", "both"):
+            raise ApplyError(f"第 {index} 段的保護方式無效。")
+        if automatic and plan:
+            previous = plan[-1]
+            first = math.ceil(round(previous.last, 8)) + 1
+            if previous.policy in ("next", "both"):
+                first += 1
+            if policy in ("previous", "both"):
+                first += 1
+        plan.append(BakeRange(start, end, first, first + (end - start) * fps / source_fps, policy))
+    return plan
+
+
+def validate_destination(first, last, bounds, label="目的幀"):
+    low, high = bounds
+    if first < low or round(last, 8) > high:
+        raise ApplyError(f"{label}超出 Maya 播放範圍 {low:g}–{high:g} 幀。請調整目的幀或縮短區段。")
+
+
+def validate_ranges(plan, bounds=None):
+    occupied = []
+    for index, segment in enumerate(plan, 1):
+        if bounds is not None:
+            validate_destination(segment.first, segment.last, bounds, f"第 {index} 段")
+        occupied.append((segment.first, segment.last, index, "動畫"))
+        occupied.extend((t, t, index, "保護幀") for t in segment.guards)
+    # Prefer the full animation overlap over an earlier one-frame boundary warning.
+    spans = sorted((s.first, s.last, i) for i, s in enumerate(plan, 1))
+    for left, right in zip(spans, spans[1:]):
+        if right[0] <= left[1] + 1e-7:
+            stop = min(left[1], right[1])
+            raise ApplyError(f"範圍 {left[2]:02d}、{right[2]:02d} 於 Maya 第 {right[0]:.10g}–{stop:.10g} 幀重疊。"
+                             "請調整目的幀或使用自動連續排列。")
+    occupied.sort()
+    for left, right in zip(occupied, occupied[1:]):
+        if right[0] <= left[1] + 1e-7:
+            raise ApplyError(f"第 {left[2]} 段的{left[3]}與第 {right[2]} 段的{right[3]}在 Maya "
+                             f"第 {right[0]:.10g} 幀重疊。請調整目的幀或烘焙方式。")
+
+
+def blocking_plan(points, tangent, bounds=None):
+    if not points:
+        raise ApplyError("請至少新增一個關鍵姿勢幀點。")
+    if tangent not in ("step", "auto", "linear", "spline", "clamped"):
+        raise ApplyError("關鍵姿勢的切線類型無效。")
+    destinations = set()
+    for source, destination in points:
+        if type(source) is not int or type(destination) is not int:
+            raise ApplyError("關鍵姿勢的來源幀與目的幀必須是整數。")
+        if bounds is not None:
+            validate_destination(destination, destination, bounds)
+        if destination in destinations:
+            raise ApplyError(f"Maya 目的幀 {destination} 重複，請調整幀點。")
+        destinations.add(destination)
+    return sorted(points, key=lambda point: point[1])
+
+
 def apply(main, fbx=None, target_unit=None, log=print, on_connected=None, on_baked=None, overwrite=False,
-          label=None, preview_source=None, z_only=False, z_only_knees=False, bake_settings=None):
+          label=None, preview_source=None, z_only=False, z_only_knees=False, bake_settings=None,
+          bake_mode="full", source_frame=None, destination_frame=None, staging=False, source_end=None,
+          blocking_points=None, blocking_tangent="step", range_rows=None, source_fps=30.0, automatic_ranges=False,
+          photo_cards=None):
     """Bake the exported character motion ``fbx`` onto the ADV rig whose Main control is ``main``.
     The result goes on a new override animation layer. Returns a summary dict; the connection
     check (rig joints vs exported joints with the constraints live, before the bake) is in
     ``check``. ``z_only`` / ``z_only_knees``: the FK elbows / knees keep only their Z bend
     (hinge.clean_baked); hands and feet stay, the Micro controls on those bones are left to the
-    rig's own twist. Both sources accept per-region bake_settings from the ADV panel."""
+    rig's own twist. Both sources accept per-region bake_settings from the ADV panel.
+    For raw blocking, photo_cards maps additional Maya times to (raw photo source, frame)."""
     started = time.time()
+    if bake_mode not in ("full", "single", "range", "blocking"):
+        raise ApplyError("無效的烘培模式。")
+    sample = bake_mode != "full"
+    cards = None
+    if photo_cards is not None and not isinstance(photo_cards, dict):
+        raise ApplyError("圖片卡需要以 Maya 目的幀對應動捕資料。")
+    if photo_cards:
+        if bake_mode != "blocking" or preview_source is None:
+            raise ApplyError("圖片卡僅支援原始動作的關鍵幀模式。")
+        if any(not isinstance(v, (list, tuple)) or len(v) != 2 for v in photo_cards.values()):
+            raise ApplyError("圖片卡需要指定動捕資料和幀號。")
+        blocking_points = list(blocking_points or []) + [(0, dest) for dest in photo_cards]
+    if range_rows is not None:
+        if bake_mode != "range" or not staging:
+            raise ApplyError("多段範圍需要指定 Maya 目的動畫層。")
+        plan = range_plan(range_rows, timing_mod.scene_fps(), automatic_ranges, source_fps)
+        validate_ranges(plan, timing_mod.playback_bounds())
+        source_frame = min(segment.start for segment in plan)
+        source_end = max(segment.end for segment in plan)
+    elif bake_mode == "blocking":
+        if not staging:
+            raise ApplyError("套用關鍵姿勢前，請指定 Maya 目的動畫層。")
+        blocking_points = blocking_plan(blocking_points, blocking_tangent, timing_mod.playback_bounds())
+        if photo_cards:
+            from .photo_cards import PhotoCards
+            cards = PhotoCards(preview_source, blocking_points, photo_cards)
+            blocking_points = [(i, dest) for i, (_, dest) in enumerate(blocking_points)]
+        sources = [source for source, _ in blocking_points]
+        source_frame, source_end = min(sources), max(sources)
+    elif sample:
+        if not isinstance(source_frame, int):
+            raise ApplyError("請指定整數動捕來源幀。")
+        if bake_mode == "single":
+            source_end = source_frame
+        if not isinstance(source_end, int) or source_end < source_frame:
+            raise ApplyError("來源結束幀必須大於或等於起始幀。")
+        if destination_frame is None:
+            destination_frame = cmds.currentTime(q=True)
+        if not math.isfinite(destination_frame) or abs(destination_frame - round(destination_frame)) > 1e-5:
+            raise ApplyError("請把 Maya 時間軸移到整數幀。")
+        destination_frame = round(destination_frame)
     rig = adv.inspect_rig(main, overwrite=overwrite)
     if rig["issues"]:
         raise ApplyError(" ".join(rig["issues"]))
@@ -492,6 +639,8 @@ def apply(main, fbx=None, target_unit=None, log=print, on_connected=None, on_bak
     raw = preview_source is not None
     if raw and cmds.upAxis(q=True, axis=True) != "y":
         raise ApplyError("原始動作模式需要 Y 軸朝上的場景。")
+    if cards and cmds.currentUnit(q=True, linear=True) != "cm":
+        raise ApplyError("混合圖片姿勢需要以公分為單位的場景。")
     if raw and (cmds.namespace(exists=CHAR_NS) or _constraints()):
         raise ApplyError(f"場景已有 {CHAR_NS} 節點或舊的角色約束，無法建立這次的暫存目標。")
     if not label:
@@ -501,23 +650,66 @@ def apply(main, fbx=None, target_unit=None, log=print, on_connected=None, on_bak
                                                    z_only_knees=z_only_knees)
     except ValueError as error:
         raise ApplyError(str(error)) from error
-    hinged = [region for region, on in settings["z_only"].items() if on and settings["modes"][region] == "fk"]
-    extra_weights, biases = {}, {}
+    weights = {region: 10.0 if mode == "ik" else 0.0 for region, mode in settings["modes"].items()}
+    weights.update(settings.get("blends", {}))
+    output = settings.get("output")
+    if output:
+        for region, control in bake_options.SWITCH_CONTROLS.items():
+            if not bake_options.selected_control(control, output["regions"]):
+                weights[region] = 0
+    hinged = [region for region, on in settings["z_only"].items() if on and weights[region] < 10]
+    extra_weights, biases, twist_groups, rolls = {}, {}, {}, {}
+    fit_poses = raw and bake_mode in ("blocking", "single") and cmds.currentUnit(q=True, angle=True) == "deg"
+    fit_weights = weights.copy()
+    if output:
+        for region in fit_weights:
+            parts = bake_options.IK_GROUPS.get("ik" + region, ("spine",))
+            for part in parts:
+                profile = output.get("part_channels", {}).get(part, output)
+                if part not in output["regions"] or not set(bake_options.DEFAULT_CHANNELS) <= set(profile["channels"]):
+                    fit_weights[region] = 0
     switches = fk_holds(namespace)
-    globals_to_bake = _global_holds(namespace, settings, log)
-    ik_switches = _ik_switches(namespace, settings["modes"])
+    globals_to_bake = _global_holds(namespace, settings, log, weights)
+    ik_switches = _ik_switches(namespace, weights)
     switches.update(dict.fromkeys(ik_switches, 0.0))
     spine = None
+    spine_offsets = {}
+    # A previous pose fit on the selected layer also affects a new FK bake.
+    # Reset only explicitly marked channels, respecting the active output regions.
+    previous_fit = layers.pose_bases(namespace)
+    if output:
+        for plug in list(previous_fit):
+            node = plug.split(".")[0]
+            if cmds.nodeType(node) in ("pointConstraint", "orientConstraint"):
+                attribute = "constraintTranslateX" if cmds.nodeType(node) == "pointConstraint" else "constraintRotateX"
+                consumers = cmds.listConnections(node + "." + attribute, s=False, d=True, type="joint") or []
+                node = consumers[0] if len(consumers) == 1 else ""
+            part = bake_options.control_part(node) if node else None
+            profile = output.get("part_channels", {}).get(part, output)
+            axis = "translate" if cmds.nodeType(plug.split(".")[0]) == "pointConstraint" else "rotate"
+            if part not in output["regions"] or not all(axis + a in profile["channels"] for a in "XYZ"):
+                del previous_fit[plug]
     if raw:
-        from .raw import neck_twist_weights, spine_holds, targets
+        from .raw import limb_twist_holds, neck_twist_weights, spine_holds, targets
+        twist_groups = limb_twist_holds(namespace, settings, fit_weights if fit_poses else None)
+        if fit_poses:
+            from . import pose_fit
+            rolls = pose_fit.roll_channels(namespace, fit_weights, twist_groups, settings, previous_fit, log)
         extra_weights = neck_twist_weights(namespace)
         biases = spine_holds(namespace)
-    if settings["modes"]["spine"] == "ik":
+    if weights["spine"] > 0:
         from .spine_ik import SpineIK
         spine = SpineIK(namespace)
+        if fit_poses and fit_weights["spine"]:
+            spine_offsets = pose_fit.spine_channels(namespace, spine, previous_fit)
     # Some ADV versions expose bias in the Channel Box but mark it non-keyable.
     recorded = adv.controlset_plugs(namespace) + list(extra_weights.values()) + list(biases) + list(switches)
     recorded.extend(globals_to_bake)
+    recorded.extend(previous_fit)
+    twist_checks = []
+    recorded.extend(plug for group in twist_groups.values() for plug in group)
+    recorded.extend(plug for plug, _ in rolls.values())
+    recorded.extend(plug for group in spine_offsets.values() for plug in group)
     if spine:
         recorded.extend(p for control in spine.controls for p in generic._plugs(control, "parent"))
     prior, prior_animated = layers.underneath(namespace, recorded, layers.sample_times())
@@ -536,20 +728,34 @@ def apply(main, fbx=None, target_unit=None, log=print, on_connected=None, on_bak
         channels.free()
         timing.prepare(import_fbx=not raw)
         if raw:
-            start, end = 0, preview_source["meta"]["frames"] - 1
+            start, end = 0, (len(cards.rows) if cards else preview_source["meta"]["frames"]) - 1
             cmds.namespace(add=CHAR_NS)
         else:
             joints = import_character(fbx)
             timing.imported()
             moving = moving_joints(joints)
             start, end = key_range({name: joints[name] for name in moving} or joints)
-        cmds.playbackOptions(minTime=start, maxTime=end, animationStartTime=start, animationEndTime=end)
+        if sample:
+            if range_rows is not None:
+                for index, segment in enumerate(plan, 1):
+                    if segment.start < start - 1e-4 or segment.end > end + 1e-4:
+                        raise ApplyError(f"第 {index} 段來源超出動捕範圍 {start:g}–{end:g}（{source_fps:g} fps）。")
+            if source_frame < start - 1e-4 or source_end > end + 1e-4:
+                raise ApplyError(f"來源幀必須在動捕範圍 {start:g}–{end:g} 之內（{source_fps:g} fps）。")
+            start, end = source_frame, source_end
+        # Sampling uses explicit source times, which can be far beyond the destination.
+        if range_rows is None and bake_mode != "blocking":
+            cmds.playbackOptions(minTime=start, maxTime=end, animationStartTime=start, animationEndTime=end)
         cmds.currentTime(start, edit=True)
         reset = adv.go_to_build_pose(main, namespace)
         if reset:
             log(f"ADV 的 build pose 沒有記錄 {len(reset)} 個控制器，已一併歸零：{', '.join(reset[:6])}")
         # Earlier FlowHMR layers' settings first; this apply's own holds below override them.
         layers.put(prior)
+        layers.put(previous_fit)
+        for group in spine_offsets.values():
+            for plug in group:
+                cmds.setAttr(plug, 0.)
         for line in layers.describe_underneath(prior, prior_animated):
             log(line)
         holds = switches.copy()
@@ -561,7 +767,15 @@ def apply(main, fbx=None, target_unit=None, log=print, on_connected=None, on_bak
         # Queries at the current frame can return the value cached before the build pose.
         cmds.currentTime(start, edit=True, update=True)
         if raw:
-            joints, moving, correctives = targets(namespace, preview_source, log)
+            joints, moving, correctives = targets(namespace, preview_source, log, twist_groups, cards)
+            for bone, group in twist_groups.items():
+                names = [_short(p.split(".")[0]) for p in group]
+                if bone not in moving or not all(n in joints for n in names):
+                    continue
+                for plug, value in group.items():
+                    cmds.setAttr(plug, value)
+                holds.update(group)
+                twist_checks.extend(names)
             for name, plug in extra_weights.items():
                 if name in joints:
                     cmds.setAttr(plug, 0)
@@ -574,7 +788,7 @@ def apply(main, fbx=None, target_unit=None, log=print, on_connected=None, on_bak
             for limb, start_joint, middle, end_joint, toe in IK_LIMBS:
                 for side in ("L", "R"):
                     region = f"{limb.lower()}_{side}"
-                    ik = settings["modes"][region] == "ik"
+                    ik = weights[region] > 0
                     if ik or region in hinged:
                         required.update(f"{name}_{side}" for name in (start_joint, middle, end_joint))
                         if ik and toe:
@@ -599,14 +813,20 @@ def apply(main, fbx=None, target_unit=None, log=print, on_connected=None, on_bak
             raise ApplyError(f"找不到 {ROOT_CONTROL}，或角色 FBX 的 {PELVIS} 沒有動作。")
         ik_ends, poles = ik_pairs(namespace, moving)
         frames = list(range(int(round(start)), int(round(end)) + 1))
+        # The temporary curves are dense, but only selected blocking poses are fitted and committed.
+        checks = sorted(set(sources)) if bake_mode == "blocking" else _check_frames(start, end)
         # The pole rest data is read from the rig, so before anything is constrained.
-        pole_data = [(pole, pole_points(namespace, joints, pole, a, b, c, frames)) for pole, a, b, c in poles]
+        pole_data = [(pole, pole_points(namespace, joints, pole, a, b, c, frames,
+                                        precise=fit_poses and b.startswith("Knee_") and b in rolls))
+                     for pole, a, b, c in poles]
         constraints, kinds, skipped, plugs = connect(namespace, joints, found + ik_ends)
+        if cards:
+            cards.place(namespace, joints, pole_data, log)
         pole_constraints, pole_plugs = connect_poles(pole_data, frames, kinds)
         constraints += pole_constraints
         plugs += pole_plugs
         for region in bake_options.LIMB_LABELS:
-            if settings["modes"][region] == "ik":
+            if weights[region] > 0:
                 limb, side = region.split("_")
                 end_control, pole = f"{namespace}IK{limb.title()}_{side}", f"{namespace}Pole{limb.title()}_{side}"
                 if not all(f"{control}.translate{axis}" in plugs for control in (end_control, pole) for axis in "XYZ"):
@@ -615,8 +835,8 @@ def apply(main, fbx=None, target_unit=None, log=print, on_connected=None, on_bak
             spine.validate()  # a locked spine IK channel should stop the apply before the bake, not after it
         ik_count =sum(1 for _, control, _ in ik_ends if control in kinds) + len(pole_constraints)
         cmds.currentTime(start, edit=True, update=True)
-        driven = sorted({joint for joint, control, _ in found if control in kinds})
-        check = compare(namespace, joints, driven, _check_frames(start, end))
+        driven = sorted({joint for joint, control, _ in found if control in kinds}.union(twist_checks))
+        check = compare(namespace, joints, driven, checks)
         log(f"已接上 {len(constraints)} 個控制器（IK 控制器 {ik_count} 個跟著 FK 擺好）。接上後和{source_name}比：{describe(check)}")
         if check["deg"] > CHECK_DEG:
             log(f"注意：沒有分段關節的骨頭也差了 {check['deg']}°，rig 的控制器和關節關係可能和預期不同。")
@@ -649,8 +869,18 @@ def apply(main, fbx=None, target_unit=None, log=print, on_connected=None, on_bak
         for plug, value in ik_switches.items():
             cmds.setAttr(plug, value)
         holds.update(ik_switches)
+        fitted = []
+        pose_bases = previous_fit.copy()
+        if fit_poses and (rolls or (spine and fit_weights["spine"])):
+            bases = {p: cmds.getAttr(p) for p, _ in rolls.values()}
+            bases.update({p: 0. for group in spine_offsets.values() for p in group})
+            fitted = pose_fit.refine(namespace, joints, spine if fit_weights["spine"] else None,
+                                     spine_offsets, rolls, frames, checks, spine_curves, plugs, log)
+            pose_bases.update({p: bases[p] for p in fitted})
+            plugs += fitted
+        holds.update({p: value for p, value in previous_fit.items() if p not in fitted})
         cmds.currentTime(start, edit=True, update=True)
-        baked = compare(namespace, joints, driven, _check_frames(start, end))
+        baked = compare(namespace, joints, driven, checks)
         log(f"烘焙後：{describe(baked)}")
         if on_baked:
             on_baked(namespace)
@@ -661,31 +891,119 @@ def apply(main, fbx=None, target_unit=None, log=print, on_connected=None, on_bak
         log(f"烘焙完成（{time.time() - bake_started:.1f} 秒），修正 {flips} 條 euler 翻轉曲線")
         info = {"namespace": namespace, "mode": "raw" if raw else "character", "rig": main, "label": label, "created": time.time(),
                 "range_seconds": previous_range}
-        if bake_settings is not None:
+        if bake_settings is not None or sample:
             info["bake_settings"] = settings
-        layer, layer_curves, unheld = layers.to_layer(channels, plugs, holds, layers.layer_name(namespace, label), info, start)
+        if sample:
+            info["bake_mode"] = bake_mode
+            info.pop("range_seconds")
+        name = layers.layer_name(namespace, label if not sample else f"{label}_{bake_mode}")
+        include = None
+        sample_plugs = set()
+        if output:
+            regions = output["regions"]
+            attributes = set(output["channels"] + output["custom"])
+            part_attributes = {
+                part: set(profile["channels"] + profile["custom"])
+                for part, profile in output.get("part_channels", {}).items()
+            }
+            required = {layers.resolve(p) for p in holds}
+
+            def control_attributes(control):
+                return part_attributes.get(bake_options.control_part(control), attributes)
+
+            def include(plug):
+                if plug in pose_bases:
+                    return True
+                control, attr = plug.rsplit(".", 1)
+                return bake_options.selected_control(control, regions) and (
+                    attr in control_attributes(control) or plug in required
+                )
+
+            default_axes = set(bake_options.DEFAULT_CHANNELS)
+            extra = set().union(*(part_attributes.get(part, attributes) for part in regions)) - default_axes
+            matched = set()
+            for control in cmds.sets(namespace + "ControlSet", q=True) or []:
+                if not bake_options.selected_control(control, regions):
+                    continue
+                for attr in control_attributes(control) - default_axes:
+                    plug = f"{control}.{attr}"
+                    if (cmds.objExists(plug) and layers._layerable(plug)
+                            and cmds.getAttr(plug, type=True) in ("bool", "enum", "long", "short", "byte", "float",
+                                                                 "double", "doubleAngle", "doubleLinear")):
+                        sample_plugs.add(layers.resolve(plug))
+                        matched.add(attr)
+            if extra - matched:
+                raise ApplyError("所選部位沒有可烘焙的屬性：" + "、".join(sorted(extra - matched)))
+            log(f"進階烘焙：已依通道設定篩選 {len(regions)} 個部位。")
+        layer, layer_curves, unheld = layers.to_layer(channels, plugs, holds, name, info, start, staging=staging,
+                                                     include=include, sample_plugs=sample_plugs, frames=frames)
         if set(unheld).intersection(globals_to_bake.keys() | ik_switches.keys()):
             raise ApplyError("無法把所選的 IK 或 Global 設定保存在本次動畫層。")
         if set(unheld).intersection([*extra_weights.values(), *biases]):
             raise ApplyError("無法把分段彎曲與扭轉的設定保存在本次動畫層。")
         if raw:
-            baked = compare(namespace, joints, driven, _check_frames(start, end))
+            baked = compare(namespace, joints, driven, checks)
             log(f"動畫層和原始動作預覽比：{describe(baked)}")
         remove_character()
-        modes = "、".join(f"{name} {settings['modes'][region].upper()}" for region, name in bake_options.MODE_LABELS.items())
-        log(f"已放進動畫層 {layer}（{len(layer_curves)} 條曲線）。{modes}。把這個動畫層靜音或刪除，就回到原本的動畫。")
+        modes = "、".join(
+            f"{name} 混合 {weights[region]:g}" if settings["modes"][region] == "blend"
+            else f"{name} {settings['modes'][region].upper()}"
+            for region, name in bake_options.MODE_LABELS.items()
+        )
+        if not sample and not staging:
+            log(f"已放進動畫層 {layer}（{len(layer_curves)} 條曲線）。{modes}。把這個動畫層靜音或刪除，就回到原本的動畫。")
         if unheld:
             log(f"{len(unheld)} 個屬性無法放進動畫層，已直接設成套用時的值：{', '.join(_short(p) for p in unheld[:6])}")
-        timing.finish(target)
+        if bake_mode == "blocking" or range_rows is not None:
+            # Restore the scene clock without shifting the temporary source keys.
+            timing.abort()
+        elif sample:
+            timing.abort()  # Restore the original scene rate, range and playback settings.
+            if start == end:
+                layers.place_single_frame(layer, destination_frame)
+            else:
+                first = layers.key_report(layer_curves)["first"]
+                if first is None:
+                    raise ApplyError("範圍內沒有可寫入的動捕 Key。")
+                # Include single-key holds for IK/FK, Global and the build pose.
+                all_curves = cmds.animLayer(layer, q=True, animCurves=True)
+                cmds.keyframe(all_curves, edit=True, animation="objects", relative=True,
+                              timeChange=destination_frame - first)
+                if not staging:
+                    last = layers.key_report(layer_curves)["last"]
+                    cmds.animLayer(layer, edit=True, passthrough=True)
+                    for t, weight in ((destination_frame - 1, 0), (destination_frame, 1), (last + 1, 0)):
+                        cmds.setKeyframe(layer, attribute="weight", time=t, value=weight, outTangentType="step")
+            cmds.currentTime(destination_frame, edit=True)
+            log(f"動捕 {start:g}–{end:g} 幀 → Maya 第 {destination_frame} 幀開始。{modes}。")
+        else:
+            timing.finish(target)
+            cmds.currentTime(0, edit=True)
         keys = layers.key_report(layer_curves)
-        cmds.currentTime(0, edit=True)
+        if not staging and keys["first"] < keys["last"]:
+            for plug in cmds.animLayer(layer, q=True, attribute=True) or []:
+                if layers.is_reducible_bake_axis(plug):
+                    curve = cmds.animLayer(layer, q=True, findCurveForPlug=plug)
+                    if curve:
+                        layers.trim_static_bake_axis(curve, keys["first"], keys["last"])
+            keys = layers.key_report(layer_curves)
         cmds.select(clear=True)
-        return {"main": main, "namespace": namespace, "layer": layer, "structure": structure, "check": check, "baked_check": baked,
+        result = {"main": main, "namespace": namespace, "layer": layer, "structure": structure, "check": check, "baked_check": baked,
                 "z_only": hinge_report,
                 "driven_controls": len(kinds), "unmapped_joints": unmapped, "skipped_controls": [_short(c) for c in skipped],
                 "fk_switches": len(switches), "bake_range_30fps": (start, end), "euler_flips_fixed": flips, "keys": keys,
                 "time_unit": cmds.currentUnit(q=True, time=True), "fps": timing_mod.scene_fps(),
                 "seconds": round(time.time() - started, 2)}
+        if bake_mode == "blocking":
+            result["blocking_points"] = blocking_points
+            result["blocking_tangent"] = blocking_tangent
+            if cards:
+                result["photo_placement"] = cards.report
+        if range_rows is not None:
+            result["ranges"] = plan
+        if pose_bases:
+            result["pose_bases"] = pose_bases
+        return result
     except Exception as error:
         if not isinstance(error, ApplyError):
             traceback.print_exc()

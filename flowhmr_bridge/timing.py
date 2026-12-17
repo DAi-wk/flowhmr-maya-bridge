@@ -20,6 +20,12 @@ UNITS = [  # (Maya unit, fps, label)
 ]
 
 
+def playback_bounds():
+    """Maya's visible playback range, in the current scene's frame units."""
+    return tuple(round(cmds.playbackOptions(q=True, **{flag: True}), 8)
+                 for flag in ("minTime", "maxTime"))
+
+
 def scene_fps():
     return MTime(1.0, MTime.kSeconds).asUnits(MTime.uiUnit())
 

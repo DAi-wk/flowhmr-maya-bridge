@@ -22,6 +22,37 @@ from . import timing as timing_mod
 
 LAYER_ATTR = "flowhmrLayer"
 DETACHED_ATTR = "flowhmrDetached"
+POSE_BASE = "flowhmrPoseBase"
+
+
+def pose_bases(namespace):
+    """Follow only the bridge's own adjustment curves through scalar animation blends."""
+    bases = {}
+    for attr in cmds.ls("*." + POSE_BASE, recursive=True) or []:
+        curve = attr.split(".")[0]
+        if not cmds.nodeType(curve).startswith("animCurveT"):
+            continue
+        node = curve
+        seen = set()
+        while node not in seen:
+            seen.add(node)
+            outgoing = cmds.listConnections(node + ".output", s=False, d=True, plugs=True) or []
+            if len(outgoing) != 1:
+                break
+            plug = outgoing[0]
+            node, field = plug.split(".", 1)
+            if cmds.nodeType(node) == "unitConversion" or "animBlendNodeBase" in cmds.nodeType(node, inherited=True):
+                continue
+            short = node.rsplit("|", 1)[-1]
+            if short.rpartition(":")[0] != namespace.rstrip(":"):
+                break
+            kind = cmds.nodeType(node)
+            if ((kind in ("orientConstraint", "pointConstraint") and field in ("offsetX", "offsetY", "offsetZ"))
+                    or (kind == "joint" and field == "twistAddition")):
+                if _layerable(plug):
+                    bases[plug] = cmds.getAttr(attr)
+            break
+    return bases
 
 
 def _is_animation(node):
@@ -165,7 +196,7 @@ def _changed(a, b):
     return abs(float(a) - float(b)) > 1e-6
 
 
-def to_layer(channels, baked, holds, name, info, start):
+def to_layer(channels, baked, holds, name, info, start, staging=False, include=None, sample_plugs=(), frames=()):
     """Move the curves now on ``baked`` plugs under a new override layer and give the rig its
     own animation back underneath.
 
@@ -179,9 +210,14 @@ def to_layer(channels, baked, holds, name, info, start):
         node = source.split(".", 1)[0] if source else None
         if node and cmds.nodeType(node).startswith("animCurveT"):
             cmds.disconnectAttr(source, plug)
-            curves[plug] = node
+            if include is None or include(plug):
+                curves[plug] = node
+            else:
+                cmds.delete(node)
     fixed = {}
-    for plug in list(channels.sources) + list(channels.values):
+    for plug in ([] if staging else list(channels.sources)) + list(channels.values):
+        if include is not None and (not include(plug) or plug in sample_plugs):
+            continue
         if plug in curves or not cmds.objExists(plug) or cmds.connectionInfo(plug, isDestination=True):
             continue
         try:
@@ -192,17 +228,21 @@ def to_layer(channels, baked, holds, name, info, start):
             continue
         if plug in channels.sources or _changed(value, channels.values[plug]):
             fixed[plug] = value
-    fixed.update({resolve(plug): value for plug, value in holds.items()})
+    fixed.update({resolve(plug): value for plug, value in holds.items() if include is None or include(plug)})
     holds = fixed
     channels.restore()
-    if not curves:
+    samples = {plug: [cmds.getAttr(plug, time=t) for t in frames] for plug in sample_plugs
+               if plug not in holds and plug not in curves}
+    if not curves and not samples:
         raise RuntimeError("烘焙後沒有找到要放進動畫層的曲線。")
     layer = cmds.animLayer(name, override=True)
     try:
         cmds.addAttr(layer, longName=LAYER_ATTR, dataType="string")
         cmds.setAttr(f"{layer}.{LAYER_ATTR}", json.dumps(info), type="string")
         held = {plug: value for plug, value in holds.items() if _layerable(plug)}
-        cmds.animLayer(layer, e=True, attribute=list(curves) + list(held))
+        if (staging or info.get("bake_mode")) and holds.keys() - held.keys():
+            raise RuntimeError("設定無法保存在動畫層：" + ", ".join(sorted(holds.keys() - held.keys())[:6]))
+        cmds.animLayer(layer, e=True, attribute=list(curves) + list(held) + list(samples))
         for plug, curve in curves.items():
             target = cmds.animLayer(layer, q=True, layeredPlug=plug)
             old = cmds.connectionInfo(target, sourceFromDestination=True)
@@ -212,6 +252,13 @@ def to_layer(channels, baked, holds, name, info, start):
                 cmds.delete(old_node)
         for plug, value in held.items():
             cmds.setKeyframe(plug, animLayer=layer, time=start, value=value)
+        for plug, values in samples.items():
+            for frame, value in zip(frames, values):
+                cmds.setKeyframe(plug, animLayer=layer, time=frame, value=value)
+            curve = cmds.animLayer(layer, q=True, findCurveForPlug=plug)
+            if not curve:
+                raise RuntimeError(f"無法烘焙所選通道：{plug}")
+            curves[plug] = curve[0] if isinstance(curve, (list, tuple)) else curve
     except Exception:
         remove_layer(layer, restore_range=False)
         for curve in curves.values():
@@ -224,6 +271,18 @@ def to_layer(channels, baked, holds, name, info, start):
         if cmds.objExists(plug) and cmds.getAttr(plug, settable=True):
             cmds.setAttr(plug, holds[plug])
     return layer, sorted(curves.values()), unheld
+
+
+def place_single_frame(layer, frame):
+    """Move the sampled pose and its switch keys in the destination scene's time unit."""
+    curves = cmds.animLayer(layer, q=True, animCurves=True) or []
+    if not curves or any(cmds.keyframe(c, q=True, keyframeCount=True) != 1 for c in curves):
+        raise RuntimeError("未能取得單幀姿勢。")
+    cmds.keyframe(curves, edit=True, animation="objects", absolute=True, timeChange=frame)
+    cmds.animLayer(layer, edit=True, passthrough=True)
+    for offset, value in ((-1, 0), (0, 1), (1, 0)):
+        cmds.setKeyframe(layer, attribute="weight", time=frame + offset, value=value,
+                         inTangentType="linear", outTangentType="step")
 
 
 def layer_info(layer):
@@ -360,6 +419,57 @@ def remove_layer(layer, restore_range=True):
         fps = timing_mod.scene_fps()
         cmds.playbackOptions(**{flag: seconds * fps for flag, seconds in zip(timing_mod.RANGE_FLAGS, info["range_seconds"])})
     return {"attributes": len(statics), "curves": len(curves), "label": info.get("label", "")}
+
+
+_SPINE_AXIS = re.compile(r"(?:FK(?:Spine\d+(?:Part\d+)?|Chest(?:Part\d+)?)|IK(?:hybrid)?Spine\d+)_M\.(?:translate|rotate)[XYZ]")
+_HEAD_NECK_AXIS = re.compile(
+    r"(?:FK|Micro)(?:Head|Neck)\d*(?:Part\d+)?_M\.(?:translate|rotate)[XYZ]"
+)
+_LIMB_AXIS = re.compile(
+    r"(?:(?:FK|Micro)(?:Scapula|Clavicle|Shoulder|Elbow|Wrist|Hip|Knee|Ankle|Toes)(?:Part\d+)?"
+    r"|IK(?:Arm|Leg|Toes)|Pole(?:Arm|Leg))_[LR]\.(?:translate|rotate)[XYZ]"
+)
+_FINGER_AXIS = re.compile(
+    r"FK(?:Thumb|Index|Middle|Ring|Pinky)Finger[123]_[LR]\.(?:translate|rotate)[XYZ]"
+)
+
+
+def is_reducible_bake_axis(plug):
+    axis = plug.rsplit("|", 1)[-1].rsplit(":", 1)[-1]
+    return any(pattern.fullmatch(axis) for pattern in (_SPINE_AXIS, _HEAD_NECK_AXIS, _LIMB_AXIS, _FINGER_AXIS))
+
+
+def trim_static_bake_axis(curve, first, last):
+    """Keep both bake boundaries. Inspect the actual layer curve, including subframe motion."""
+    span = dict(time=(first, last))
+    times = cmds.keyframe(curve, q=True, timeChange=True, **span) or []
+    # Maya converts time via ticks, so fractional boundaries can differ by a few ulps.
+    if len(times) <= 2 or abs(times[0] - first) > 1e-7 or abs(times[-1] - last) > 1e-7:
+        return 0
+    first, last = times[0], times[-1]
+    values = cmds.keyframe(curve, q=True, valueChange=True, **span)
+    if max(values) - min(values) > 1e-8:
+        return 0
+    # Equal keys can still describe a curved segment. Both inward-facing
+    # tangents must be horizontal (or the segment must be stepped).
+    tangents = dict(time=(first, last), q=True)
+    outgoing = cmds.keyTangent(curve, outAngle=True, **tangents)
+    incoming = cmds.keyTangent(curve, inAngle=True, **tangents)
+    kinds = cmds.keyTangent(curve, outTangentType=True, **tangents)
+    for kind, a, b in zip(kinds, outgoing, incoming[1:]):
+        if kind not in ("step", "stepnext") and max(abs(a), abs(b)) > 1e-8:
+            return 0
+    # Preserve the tangent facing the guard/outside segment before removing its neighbours.
+    for t, outer in ((first, "inTangentType"), (last, "outTangentType")):
+        at = dict(time=(t, t))
+        kind = cmds.keyTangent(curve, q=True, **at, **{outer: True})[0]
+        cmds.keyTangent(curve, e=True, lock=False, **at)
+        if kind not in ("fixed", "step", "stepnext", "linear", "flat"):
+            cmds.keyTangent(curve, e=True, **at, **{outer: "fixed"})
+    cmds.cutKey(curve, time=(times[1], times[-2]), animation="objects", clear=True)
+    cmds.keyTangent(curve, e=True, time=(first, first), outTangentType="linear")
+    cmds.keyTangent(curve, e=True, time=(last, last), inTangentType="linear")
+    return len(times) - 2
 
 
 def key_report(curves):

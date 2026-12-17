@@ -368,7 +368,15 @@ def _axis(limb, controls, joints, frames, axis):
 def _key(frame, nodes):
     for node in nodes:
         for a in "XYZ":
-            cmds.setKeyframe(node, attribute="rotate" + a, time=frame, value=cmds.getAttr(f"{node}.rotate{a}"))
+            plug = f"{node}.rotate{a}"
+            value = cmds.getAttr(plug)
+            source = cmds.connectionInfo(plug, sourceFromDestination=True)
+            curve = source.split(".", 1)[0] if source else None
+            # Maya can route control keys to a previous, temporarily detached layer.
+            if curve and cmds.nodeType(curve) == "animCurveTA":
+                cmds.setKeyframe(curve, time=frame, value=value)
+            else:
+                cmds.setKeyframe(plug, time=frame, value=value)
 
 
 def clean_baked(chains, frames, axis=None):

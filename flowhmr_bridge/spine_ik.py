@@ -147,3 +147,85 @@ class SpineIK:
                 cmds.setAttr(f"{node}.rotate", 0.0, 0.0, 0.0)
             else:
                 _set_rotation(node, end_rotation)
+
+    def refiner(self, targets, log):
+        """Fit only interior controls, preserving both end poses and the rig's scale."""
+        try:
+            import numpy as np
+        except ImportError:
+            log("找不到 NumPy，脊椎保留原本的 spline IK 對齊。")
+            return None
+        from .pose_fit import _delta, _pose
+        pairs = []
+        for joint in self.joints:
+            name = joint.rsplit("|", 1)[-1].rsplit(":", 1)[-1]
+            if name in targets:
+                pairs.append((joint, targets[name]))
+        if len(pairs) < 3 or pairs[0][0] != self.joints[0] or pairs[-1][0] != self.joints[-1]:
+            return None
+        curves = []
+        for control in self.primary[1:-1]:
+            for attr in ("translate", "rotate"):
+                for axis in "XYZ":
+                    plug = control + "." + attr + axis
+                    curves.append(cmds.connectionInfo(plug, sourceFromDestination=True).split(".")[0])
+        if not curves or not all(curves):
+            return None
+        # Positions in cm and small-angle residuals in degrees. Penalize the
+        # largest interior errors more strongly on successive iterations.
+        limit = np.tile([1., 1., 1., 12., 12., 12.], len(curves) // 6)
+
+        def fit(frame):
+            desired = [_pose(node) for _, node in pairs]
+            at = (frame, frame)
+
+            def residual():
+                rows = []
+                for (node, _), (point, rotation) in zip(pairs, desired):
+                    pos, rot = _pose(node)
+                    q = _delta(rotation, rot)
+                    rows.append([*((pos - point) * 25.), q.x * 114.592, q.y * 114.592, q.z * 114.592])
+                return np.array(rows)
+
+            def score(error):
+                return (np.linalg.norm(error[:, 3:], axis=1).max() + .12 * np.linalg.norm(error)
+                        + .35 * np.linalg.norm(error[:, :3], axis=1).max())
+
+            def write(curve, value):
+                cmds.keyframe(curve, edit=True, time=at, animation="objects", absolute=True, valueChange=float(value))
+
+            start = np.array([cmds.keyframe(c, q=True, time=at, valueChange=True)[0] for c in curves])
+            x = start.copy()
+            error = residual()
+            for iteration in range(5):
+                if score(error) < .01:
+                    break
+                weights = np.ones_like(error)
+                if iteration:
+                    rotation = np.linalg.norm(error[:, 3:], axis=1)
+                    weights[:, 3:] += 2 * (rotation[:, None] / max(.01, rotation.max())) ** 2
+                    distance = np.linalg.norm(error[:, :3], axis=1)
+                    weights[:, :3] += 1.25 * (distance[:, None] / max(.01, distance.max())) ** 2
+                weights[[0, -1]] = 100
+                jac = []
+                for c, value in zip(curves, x):
+                    write(c, value + .01)
+                    jac.append(((residual() - error) * weights / .01).ravel())
+                    write(c, value)
+                j = np.array(jac).T
+                step = np.linalg.lstsq(np.vstack((j, .25 * np.eye(len(x)))),
+                                       np.r_[-(error * weights).ravel(), np.zeros(len(x))], rcond=None)[0]
+                for scale in (1., .5, .25):
+                    trial = start + np.clip(x + scale * step - start, -limit, limit)
+                    for c, value in zip(curves, trial):
+                        write(c, value)
+                    candidate = residual()
+                    if (np.max(np.abs(candidate[[0, -1]])) <= max(.001, np.max(np.abs(error[[0, -1]])))
+                            and score(candidate) < score(error)):
+                        x, error = trial, candidate
+                        break
+                else:
+                    for c, value in zip(curves, x):
+                        write(c, value)
+                    break
+        return fit

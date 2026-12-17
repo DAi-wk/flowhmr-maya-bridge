@@ -152,9 +152,9 @@ def inspect(profile, namespace, overwrite=False):
     animated = layers.Channels(bake_channels(profile, namespace)).animated
     if animated and not overwrite:
         issues.append(f"有 {len(animated)} 個控制器已經有動畫（例如 {', '.join(a.split(':')[-1] for a in animated[:3])}）。"
-                      "要疊上 FlowHMR 的動作，請勾選「rig 已有動畫時也套用」。")
+                      "請勾選「rig 已有動畫時也套用」。")
     elif animated:
-        notes.append(f"{len(animated)} 個控制器已經有動畫：FlowHMR 的動作會放在新的動畫層，原動畫保留在下層。")
+        notes.append(f"{len(animated)} 個控制器已有動畫。")
     missing = sorted(wanted - set(controls))
     if missing:
         notes.append(f"{len(missing)} 個控制器在場景中找不到，會略過：{', '.join(m.split(':')[-1] for m in missing[:4])}")
@@ -635,7 +635,7 @@ def key_report(controls):
 
 
 def apply(main_namespace, profile, fbx, target_unit=None, log=print, on_connected=None, on_baked=None,
-          overwrite=False, label=None):
+          overwrite=False, label=None, staging=False):
     """Retarget ``fbx`` (FlowHMR ``flowhmr`` profile, T pose at frame -1) onto the rig in
     ``main_namespace`` ("" or "Ns:") using ``profile``. The result goes on a new override
     animation layer; the rig's own animation stays underneath (``overwrite`` must be True when
@@ -656,7 +656,7 @@ def apply(main_namespace, profile, fbx, target_unit=None, log=print, on_connecte
     channels = layers.Channels(recorded + list(prior), label=label)
     if channels.animated and not overwrite:
         raise ApplyError(f"有 {len(channels.animated)} 個控制器已經有動畫（例如 {', '.join(channels.animated[:3])}）。"
-                         "要疊上 FlowHMR 的動作，請勾選「rig 已有動畫時也套用」。")
+                         "請勾選「rig 已有動畫時也套用」。")
     timing = timing_mod.Timing()
     target = target_unit or timing.unit
     previous_range = layers.range_seconds()
@@ -719,8 +719,9 @@ def apply(main_namespace, profile, fbx, target_unit=None, log=print, on_connecte
             on_baked(namespace)
         info = {"namespace": namespace, "mode": "custom", "profile": profile.get("name"), "label": label,
                 "created": time.time(), "range_seconds": previous_range}
-        layer, layer_curves, unheld = layers.to_layer(channels, plugs, holds, layers.layer_name(namespace, label), info, start)
-        log(f"已放進動畫層 {layer}（{len(layer_curves)} 條曲線）。把這個動畫層靜音或刪除，就回到原本的動畫。")
+        layer, layer_curves, unheld = layers.to_layer(channels, plugs, holds, layers.layer_name(namespace, label), info, start, staging=staging)
+        if not staging:
+            log(f"已放進動畫層 {layer}（{len(layer_curves)} 條曲線）。把這個動畫層靜音或刪除，就回到原本的動畫。")
         if unheld:
             log(f"{len(unheld)} 個屬性（例如 proxy 切換屬性）無法放進動畫層，已直接設成套用時的值：{', '.join(p.split(':')[-1] for p in unheld[:6])}")
         timing.finish(target)

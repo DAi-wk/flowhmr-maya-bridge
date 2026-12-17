@@ -6,6 +6,7 @@ runtime/python.exe for tests). Only loopback addresses are used.
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import urllib.error
@@ -69,6 +70,8 @@ class FlowHMRClient:
         self.fixed_port = int(port) if port else None
         self.port = self.fixed_port or discover_port(self.root)
         self.timeout = timeout
+        self.motion_fps = None
+        self.verified_rates = {}
 
     def locate(self, timeout=0.6):
         """Without a fixed port, switch to the first listed port where FlowHMR answers.
@@ -122,6 +125,7 @@ class FlowHMRClient:
         data = self._json("/api/info", timeout)
         if not isinstance(data, dict) or "fps" not in data:
             raise FlowHMRError(f"{self.base_url} does not look like FlowHMR")
+        self.motion_fps = motion_rate(data)
         return data
 
     def version(self):
@@ -169,7 +173,7 @@ class FlowHMRClient:
             model = next((m for m in catalog["models"] if m["id"] == identifier), None)
             if not model or model["kind"] != "fbx":
                 raise FlowHMRError("這個任務指定的預覽角色不是 FBX，無法用在 Maya rig。請選用同一個 rig 的蒙皮角色，"
-                                   "或取消「使用 HMR 已儲存的角色設定」。")
+                                   "或取消「使用HMR已儲存的角色重定向設定」。")
             # Opening a library model only issues a local read ticket. It does not change the assignment.
             path = f"/api/character-library/{urllib.parse.quote(identifier, safe='')}/open"
             ticket = json.loads(self._response(path, method="POST")[1])["ticket"]
@@ -197,6 +201,21 @@ class FlowHMRClient:
         return path
 
 
+def motion_rate(data):
+    """Rate of the solved motion, never the input video's capture rate."""
+    for key in ("motion_fps", "motionFps", "fps"):
+        value = data.get(key)
+        if isinstance(value, bool):
+            continue
+        try:
+            fps = float(value)
+        except (ValueError, TypeError, OverflowError):
+            continue
+        if math.isfinite(fps) and fps > 0:
+            return fps
+    return None
+
+
 def summarize(row):
     scene = row.get("person_count") is not None or row.get("scene_state") is not None
     return {
@@ -206,6 +225,7 @@ def summarize(row):
         "progress": row.get("progress"),
         "message": row.get("message") or "",
         "frames": row.get("num_frames"),
+        "fps": motion_rate(row),
         "created": row.get("created"),
         "finished": row.get("finished"),
         "scene": scene,

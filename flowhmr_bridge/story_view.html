@@ -1,0 +1,241 @@
+<!doctype html><meta charset="utf-8">
+<script type="importmap">{"imports":{"three":"@STATIC@/vendor/three/three.module.min.js"}}</script>
+<script type="module">
+const config = @CONFIG@;
+function bytes(url) {
+  return new Promise((resolve,reject)=>{
+    const xhr=new XMLHttpRequest();
+    xhr.open("GET",url);
+    xhr.responseType="arraybuffer";
+    xhr.onload=()=>xhr.response?.byteLength ? resolve(xhr.response) : reject(Error("Empty file"));
+    xhr.onerror=()=>reject(Error("File read failed"));
+    xhr.send();
+  });
+}
+try {
+  const T=await import("three");
+  const {loadFbxCharacter}=await import("@STATIC@/js/fbx-character-asset.js");
+  const {createFbxCharacterRetarget}=await import("@STATIC@/js/fbx-character-retarget.js");
+  const files=await Promise.all(config.files.map(async ([name,url])=>new File([await bytes(url)],name)));
+  const asset=await loadFbxCharacter(files,files[0]);
+  const root=asset.clone();
+  function solver(data,meta){
+    const j=(meta.frames+1)*156, q=j+meta.frames*208;
+    const motion={...meta,rest:data.subarray(0,156),joints:data.subarray(156,j),
+      quaternions:data.subarray(j,q),contacts:data.subarray(q,q+4*meta.frames)};
+    return createFbxCharacterRetarget(root,asset,motion,{poseOffsets:config.offsets});
+  }
+  // Each solver caches its last frame. Restore the video transforms even if
+  // the next request asks for the very same frame after viewing a photo.
+  const nodes=[];
+  root.traverse(node=>nodes.push(node));
+  const snapshot=()=>nodes.map(n=>[n.position.clone(),n.quaternion.clone(),n.scale.clone()]);
+  function restore(pose){
+    nodes.forEach((n,i)=>{
+      n.position.copy(pose[i][0]); n.quaternion.copy(pose[i][1]); n.scale.copy(pose[i][2]);
+    });
+    root.updateMatrixWorld(true);
+  }
+  const bind=snapshot();
+  const rig=solver(new Float32Array(await bytes("motion.bin")),config.meta);
+  const renderer=new T.WebGLRenderer({antialias:true,preserveDrawingBuffer:true});
+  renderer.setSize(400,400,false);
+  renderer.setClearColor(0x414141);
+  renderer.shadowMap.type=T.PCFShadowMap;
+  const scene=new T.Scene(), camera=new T.PerspectiveCamera(32,1,.01,1000);
+  const sun=new T.DirectionalLight(), fill=new T.DirectionalLight(), ambient=new T.AmbientLight();
+  fill.target=sun.target;
+  scene.add(root,sun,sun.target,fill,ambient);
+  const grid=new T.GridHelper(20,40,0x995555,0x535353);
+  grid.material.transparent=true;
+  grid.material.depthWrite=false;
+  grid.renderOrder=3;
+  scene.add(grid);
+  const meshes=[];
+  root.traverse(node=>{if(node.isMesh) meshes.push(node);});
+
+  // Share the directional shadow map, with separate filtering on the floor.
+  const floorRadius={value:3};
+  const floorMaterial=new T.ShadowMaterial({depthWrite:false});
+  floorMaterial.onBeforeCompile=shader=>{
+    shader.uniforms.floorRadius=floorRadius;
+    const mask=T.ShaderChunk.shadowmask_pars_fragment.replaceAll("directionalLight.shadowRadius","floorRadius");
+    shader.fragmentShader="uniform float floorRadius;\n"+shader.fragmentShader.replace("#include <shadowmask_pars_fragment>",mask);
+  };
+  const floor=new T.Mesh(new T.PlaneGeometry(1,1),floorMaterial);
+  floor.rotation.x=-Math.PI/2;
+  floor.receiveShadow=true;
+  floor.renderOrder=1;
+  scene.add(floor);
+
+  const skeleton=asset.getRig(root);
+  const bones=config.offsets?.retarget ? skeleton.manualBones ?? skeleton.bones : skeleton.bones;
+  const contactGeometry=new T.PlaneGeometry(1,1);
+  const contacts=[0,1].map(side=>{
+    const material=new T.ShaderMaterial({
+      transparent:true,depthWrite:false,uniforms:{density:{value:0}},
+      vertexShader:`varying vec2 vUv;
+        void main(){vUv=uv;gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.);}`,
+      fragmentShader:`varying vec2 vUv;
+        uniform float density;
+        void main(){
+          vec2 d=2.*vUv-1.;
+          gl_FragColor=vec4(0.,0.,0.,density*pow(max(0.,1.-dot(d,d)),2.));
+        }`
+    });
+    const pad=new T.Mesh(contactGeometry,material);
+    pad.rotation.x=-Math.PI/2;
+    pad.renderOrder=2;
+    scene.add(pad);
+    return {pad,ankle:bones[rig.sourceToTarget[7+side]],toe:bones[rig.sourceToTarget[10+side]]};
+  });
+  const center=new T.Vector3(), size=new T.Vector3(), tip=new T.Vector3();
+  function lighting(o,span,ground){
+    const direction=o.sun ? o.brightness/100 : 0;
+    const shadows=direction>0 && (o.selfShadow || o.ground);
+    const angle=T.MathUtils.degToRad(o.angle);
+    sun.position.set(Math.sin(angle),1,Math.cos(angle)).multiplyScalar(span*2).add(center);
+    sun.target.position.copy(center);
+    fill.position.copy(sun.position);
+    // Unshadowed fill preserves the total light while reducing self-shadow contrast.
+    sun.intensity=direction*(o.selfShadow ? Math.max(.001,o.strength/100) : 1);
+    fill.intensity=direction-sun.intensity;
+    ambient.color.set(o.tint);
+    ambient.intensity=o.ambient ? o.fill/100 : 0;
+    renderer.shadowMap.enabled=sun.castShadow=shadows;
+    for(const mesh of meshes){
+      mesh.castShadow=shadows;
+      mesh.receiveShadow=shadows && o.selfShadow && o.strength>0;
+    }
+    if(shadows){
+      const shadow=sun.shadow, extent=Math.max(span,size.z)*1.2;
+      if(shadow.mapSize.width!==o.resolution){
+        shadow.map?.dispose();
+        shadow.map=null;
+        shadow.mapSize.setScalar(o.resolution);
+      }
+      Object.assign(shadow.camera,{left:-extent,right:extent,bottom:-extent,top:extent,near:span*.01,far:span*6});
+      shadow.camera.updateProjectionMatrix();
+      shadow.normalBias=span*.002;
+      shadow.bias=-.00012;
+      shadow.radius=o.softness;
+    }
+    grid.visible=o.grid;
+    grid.material.opacity=o.lines/100;
+    grid.position.set(center.x,ground,center.z);
+    floor.visible=shadows && o.ground;
+    floor.position.copy(grid.position);
+    floor.scale.setScalar(span*5);
+    floorMaterial.opacity=o.opacity/100;
+    floorRadius.value=o.blur;
+    for(const {pad,ankle,toe} of contacts){
+      pad.visible=o.contact && !!ankle;
+      if(!pad.visible) continue;
+      ankle.getWorldPosition(pad.position);
+      if(toe) pad.position.lerp(toe.getWorldPosition(tip),.5);
+      const lift=Math.max(0,(pad.position.y-ground)/span-.07);
+      pad.material.uniforms.density.value=o.density/100*Math.max(0,1-lift*9);
+      pad.position.y=ground;
+      pad.scale.setScalar(span*.22*o.spread/100);
+    }
+  }
+
+  // Reconstruct view-space positions from the character depth buffer for SSAO.
+  const post=new T.Scene(), ortho=new T.OrthographicCamera(-1,1,1,-1,0,2);
+  const uniforms={image:{value:null},depthMap:{value:null},invProjection:{value:camera.projectionMatrixInverse},
+    amount:{value:0},radius:{value:0},pixel:{value:0}};
+  const composite=new T.ShaderMaterial({
+    uniforms,depthTest:false,depthWrite:false,
+    vertexShader:`varying vec2 vUv;
+      void main(){vUv=uv;gl_Position=vec4(position.xy,0.,1.);}`,
+    fragmentShader:`
+      varying vec2 vUv;
+      uniform sampler2D image,depthMap;
+      uniform mat4 invProjection;
+      uniform float amount,radius,pixel;
+      vec3 reconstruct(vec2 uv){
+        float z=texture2D(depthMap,uv).r;
+        vec4 p=invProjection*vec4(uv*2.-1.,z*2.-1.,1.);
+        return p.xyz/p.w;
+      }
+      float occlusion(){
+        vec3 p=reconstruct(vUv);
+        vec3 normal=normalize(cross(dFdx(p),dFdy(p)));
+        if(texture2D(depthMap,vUv).r>=.99999) return 0.;
+        float reach=radius/(-2.*p.z*invProjection[1][1]);
+        float sum=0.;
+        for(int i=0;i<20;i++){
+          float a=float(i)*2.39996;
+          vec2 uv=vUv+vec2(cos(a),sin(a))*max(pixel,reach*(float(i)+1.)/20.);
+          vec3 delta=reconstruct(uv)-p;
+          float dist=max(.000001,length(delta));
+          sum+=max(0.,dot(normal,delta)/dist-.06)*(1.-smoothstep(0.,radius,dist));
+        }
+        return clamp(sum*.18*amount,0.,.85);
+      }
+      void main(){
+        vec3 color=texture2D(image,vUv).rgb;
+        if(amount>0.) color*=1.-occlusion();
+        gl_FragColor=vec4(color,1.);
+        #include <colorspace_fragment>
+      }`
+  });
+  post.add(new T.Mesh(new T.PlaneGeometry(2,2),composite));
+  const buffers=new Map();
+  function render(o,span){
+    if(!o.ao && o.aa==="一般"){
+      renderer.render(scene,camera);
+      return;
+    }
+    const width=o.aa==="高品質" ? 800 : 400;
+    const samples=o.aa==="關閉" ? 0 : Math.min(4,renderer.capabilities.maxSamples||0);
+    const key=width+":"+samples;
+    if(!buffers.has(key)){
+      const target=new T.WebGLRenderTarget(width,width,{samples});
+      target.depthTexture=new T.DepthTexture(width,width);
+      buffers.set(key,target);
+    }
+    const buffer=buffers.get(key);
+    renderer.setRenderTarget(buffer);
+    renderer.render(scene,camera);
+    renderer.setRenderTarget(null);
+    uniforms.image.value=buffer.texture;
+    uniforms.depthMap.value=buffer.depthTexture;
+    uniforms.amount.value=o.ao ? o.aoStrength/100 : 0;
+    uniforms.radius.value=span*o.radius/100;
+    uniforms.pixel.value=1/width;
+    renderer.render(post,ortho);
+  }
+  window.drawPose=(frame,o,source=rig)=>{
+    // Frame-only requests from older clients use the original unshadowed lights.
+    if(!o || o.sun===undefined){
+      o={sun:true,brightness:200,angle:18,ambient:true,tint:"#ffffff",fill:125,
+         grid:true,lines:100,aa:"一般",selfShadow:false,ground:false,contact:false,ao:false};
+    }
+    if(!source.apply(frame)) throw Error("Cannot solve pose");
+    root.updateMatrixWorld(true);
+    const box=new T.Box3().setFromObject(root,true);
+    box.getCenter(center);
+    box.getSize(size);
+    const span=Math.max(size.x,size.y,.1);
+    lighting(o,span,box.min.y);
+    camera.position.copy(center).add(new T.Vector3(0,span*.13,span*2.05+size.z*.3));
+    camera.lookAt(center);
+    camera.near=span*.1;
+    camera.far=Math.max(30,span*8+size.z);
+    camera.updateProjectionMatrix();
+    render(o,span);
+    return renderer.domElement.toDataURL("image/jpeg",.9).split(",")[1];
+  };
+  window.drawPhoto=(photo,options)=>{
+    const previous=snapshot();
+    try{
+      restore(bind);
+      const bytes=Uint8Array.from(atob(photo.data),c=>c.charCodeAt(0));
+      const pose=solver(new Float32Array(bytes.buffer),photo.meta);
+      return window.drawPose(Math.floor(photo.meta.frames/2),options,pose);
+    }finally{restore(previous);}
+  };
+  window.poseStatus="ready";
+} catch(e) { window.poseStatus=String(e)+" "+e.stack; }
+</script>

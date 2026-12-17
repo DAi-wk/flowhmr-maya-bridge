@@ -480,7 +480,7 @@ def _inside(path, chain_joints):
 
 
 def apply(namespace, profile, source, target_unit=None, log=print, on_connected=None, on_baked=None,
-          overwrite=False, label=None, refine=False, z_only=False, z_only_knees=False):
+          overwrite=False, label=None, refine=False, z_only=False, z_only_knees=False, staging=False):
     """Bake the job's preview solve (``source`` = client.preview_source) onto the rig in ``namespace``
     ("" or "Ns:") through ``profile``. The result goes on a new override animation layer.
     ``refine`` solves the spread controls numerically (slow) instead of following one joint.
@@ -513,7 +513,7 @@ def apply(namespace, profile, source, target_unit=None, log=print, on_connected=
     channels = layers.Channels(recorded + list(prior), label=label)
     if channels.animated and not overwrite:
         raise ApplyError(f"有 {len(channels.animated)} 個控制器已經有動畫（例如 {', '.join(channels.animated[:3])}）。"
-                         "要疊上 FlowHMR 的動作，請勾選「rig 已有動畫時也套用」。")
+                         "請勾選「rig 已有動畫時也套用」。")
     timing = timing_mod.Timing()
     target_unit = target_unit or timing.unit
     previous_range = layers.range_seconds()
@@ -591,7 +591,7 @@ def apply(namespace, profile, source, target_unit=None, log=print, on_connected=
             if not saved:
                 raise
             raise ApplyError(f"{error} HMR 為這個人物儲存的預覽角色（{source.get('model_name')}）不是這個 rig 的蒙皮骨架。"
-                             "請在 HMR 改用這個 rig 的蒙皮 FBX 並儲存，或取消勾選「使用 HMR 已儲存的角色設定」。") from None
+                             "請在 HMR 改用這個 rig 的蒙皮 FBX 並儲存，或取消勾選「使用HMR已儲存的角色重定向設定」。") from None
         targets = Targets(namespace, tracks, samples, frames_count)
         # Joints the preview keeps at their rest local transform between solved ones (Part joints):
         # a control that twists them is fine only if a follower puts them back.
@@ -746,7 +746,7 @@ def apply(namespace, profile, source, target_unit=None, log=print, on_connected=
             on_baked(namespace)
         info = {"namespace": namespace, "mode": "custom_hmr", "profile": profile.get("name"), "label": label,
                 "created": time.time(), "range_seconds": previous_range}
-        layer, layer_curves, unheld = layers.to_layer(channels, plugs, holds, layers.layer_name(namespace, label), info, start)
+        layer, layer_curves, unheld = layers.to_layer(channels, plugs, holds, layers.layer_name(namespace, label), info, start, staging=staging)
         settings = {namespace + p for p in hmr_hold}
         if settings.intersection(unheld):
             raise ApplyError("hmr.hold 的設定無法放進動畫層（移除動畫層後會留在 rig 上）："
@@ -754,7 +754,8 @@ def apply(namespace, profile, source, target_unit=None, log=print, on_connected=
         baked = compare(namespace, targets, check_names, _check_frames(start, end))
         log(f"動畫層和 HMR 預覽比：{describe(baked)}")
         character.remove_character()
-        log(f"已放進動畫層 {layer}（{len(layer_curves)} 條曲線）。把這個動畫層靜音或刪除，就回到原本的動畫。")
+        if not staging:
+            log(f"已放進動畫層 {layer}（{len(layer_curves)} 條曲線）。把這個動畫層靜音或刪除，就回到原本的動畫。")
         if unheld:
             log(f"{len(unheld)} 個屬性無法放進動畫層，已直接設成套用時的值：{', '.join(_short(p) for p in unheld[:6])}")
         timing.finish(target_unit)

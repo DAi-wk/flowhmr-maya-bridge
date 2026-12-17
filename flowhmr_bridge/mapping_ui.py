@@ -19,6 +19,7 @@ try:
 except ImportError:  # Maya 2024 and earlier
     from PySide2 import QtCore, QtGui, QtWidgets
 
+from .fields import ComboBox
 from . import generic, mapping
 
 SLOT_ROLE = QtCore.Qt.UserRole
@@ -288,14 +289,14 @@ class MappingEditor(MayaQWidgetDockableMixin, QtWidgets.QWidget):
 
         row = QtWidgets.QHBoxLayout()
         row.addWidget(QtWidgets.QLabel("從範本"))
-        self.template_combo = QtWidgets.QComboBox()
+        self.template_combo = ComboBox()
         self._refresh_templates()
         load_template = QtWidgets.QPushButton("載入")
         load_template.clicked.connect(self.load_template)
         row.addWidget(self.template_combo, 1)
         row.addWidget(load_template)
         row.addWidget(QtWidgets.QLabel("namespace"))
-        self.ns_combo = QtWidgets.QComboBox()
+        self.ns_combo = ComboBox()
         self.ns_combo.currentIndexChanged.connect(self.validate)
         refresh = QtWidgets.QToolButton(text="↻")
         refresh.clicked.connect(lambda: self.refresh_namespaces(self.namespace()))
@@ -399,7 +400,7 @@ class MappingEditor(MayaQWidgetDockableMixin, QtWidgets.QWidget):
             header.setSectionResizeMode(column, QtWidgets.QHeaderView.ResizeToContents)
         self._mode_boxes = {}
         for row, key in enumerate(LIMB_LABELS):
-            box = QtWidgets.QComboBox()
+            box = ComboBox()
             box.addItem("FK", "fk")
             box.addItem("IK", "ik")
             self.limb_table.setCellWidget(row, 0, box)

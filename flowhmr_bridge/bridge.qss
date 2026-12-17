@@ -1,0 +1,166 @@
+QWidget {
+    font-family: "@FAMILY@";
+    font-size: 12px;
+}
+QFrame#overview QLabel#panelTitle, QPushButton[bakeRegion="true"] {
+    font-family: "@HEAVY_FAMILY@";
+    font-weight: @BLACK_WEIGHT@;
+}
+QWidget#FlowHMRBridgePanel, QWidget#bridgeControls {
+    background: #121417;
+}
+QFrame#bridgeHeaderLine { background: #727272; }
+QLabel, QCheckBox { color: #e8e8e8; }
+QCheckBox { spacing: 5px; }
+QCheckBox::indicator { width: 13px; height: 13px; }
+QCheckBox::indicator:unchecked {
+    background: #2b2d30; border: 1px solid #a0a0a0; border-radius: 2px;
+}
+QCheckBox::indicator:checked { image: url("@ICONS@/checked.svg"); }
+QCheckBox::indicator:indeterminate { image: url("@ICONS@/partial.svg"); }
+QCheckBox:disabled { color: #919191; }
+QWidget#bridgeControls QPushButton:disabled, QWidget#bridgeControls QToolButton:disabled {
+    background: #1a1a1a; color: #979797; border-color: #323232;
+}
+QWidget#bridgeControls QComboBox, QWidget#bridgeControls QLineEdit,
+QWidget#bridgeControls QSpinBox, QWidget#bridgeControls QPlainTextEdit,
+QWidget#bridgeControls QListWidget {
+    background: #1e2023; color: #f2f2f2; border: 1px solid #868686;
+    border-radius: 2px; padding: 1px 4px; selection-background-color: #4c4e51;
+}
+QWidget#bridgeControls QPlainTextEdit { padding: 4px; }
+QScrollBar:vertical { background: #16181b; width: 7px; margin: 0; }
+QScrollBar:horizontal { background: #16181b; height: 7px; margin: 0; }
+QScrollBar::handle { background: #6b6b6b; border-radius: 3px; }
+QScrollBar::handle:vertical { min-height: 18px; }
+QScrollBar::handle:horizontal { min-width: 18px; }
+QScrollBar::add-page, QScrollBar::sub-page { background: transparent; }
+QScrollBar::add-line, QScrollBar::sub-line { width: 0; height: 0; }
+
+
+/* Main workspace. Keep these selectors local to the bridge and its footer. */
+QWidget#bridgeControls, QWidget#bakeControls, QWidget#rangeEditor { background: #101010; }
+QScrollArea#mainScroll, QWidget#bridgeControls QScrollArea, QWidget#bridgeControls QListWidget {
+    border: none; padding: 0; background: transparent;
+}
+QWidget#bridgeControls QLabel, QWidget#bridgeControls QCheckBox, QWidget#bridgeHeader QLabel {
+    color: #f1f1f1; background: transparent; font-size: 13px; font-weight: bold;
+}
+QWidget#bridgeHeader QLabel#bridgeTitle { font-size: 19px; font-weight: bold; }
+QWidget#bridgeHeader QLabel#connectionStatus { font-size: 12px; }
+QWidget#bridgeHeader, QWidget#bridgeControls QFrame#bridgeSection, QFrame#resultStrip {
+    background: qlineargradient(x1:0,y1:0,x2:1,y2:0,stop:0 #292929,stop:.3 #1a1a1a,stop:.72 #141414,stop:1 #222);
+    border: 1px solid #525252; border-radius: 6px;
+}
+QWidget#bridgeControls QFrame#bridgeSection QToolButton { padding: 0 8px; min-height: 18px; }
+QWidget#bridgeControls QFrame#bridgeSection QComboBox { padding: 0px 5px; }
+QFrame#bridgeRule { background: #646464; border: none; }
+QWidget#bridgeControls QLabel#sectionHeading {
+    font-size: 15px; font-weight: bold; color: white; border-left: 5px solid #c6fc00; padding-left: 11px;
+}
+QFrame#resultStrip QCheckBox::indicator:checked,
+QWidget#bridgeControls QFrame#bridgeSection QCheckBox::indicator:checked { image: url("@ICONS@/bridge_checked.svg"); }
+QWidget#bridgeHeader QPushButton, QWidget#bridgeHeader QToolButton,
+QWidget#bridgeControls QPushButton, QWidget#bridgeControls QToolButton, QFrame#resultStrip QPushButton {
+    background: qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 #494949,stop:.45 #303030,stop:1 #191919);
+    border: 1px solid #686868; border-top-color: #919191; color: #f3f3f3;
+    border-radius: 5px; font-size: 13px; font-weight: bold; padding: 2px 9px;
+}
+QWidget#bridgeHeader QPushButton, QWidget#bridgeHeader QToolButton { padding: 2px 7px; }
+QWidget#bridgeHeader QPushButton:disabled, QWidget#bridgeControls QPushButton:disabled,
+QFrame#resultStrip QPushButton:disabled { color: #999; border-color: #484848; }
+QWidget#bridgeHeader QPushButton#nextAction:enabled, QWidget#bridgeControls QPushButton#modeChoice:checked {
+    background: qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 #fff964,stop:.48 #ffed00,stop:1 #dfc600); color: #111;
+}
+QWidget#bridgeControls QPushButton#modeChoice {
+    background: transparent; border-radius: 10px; border: 1px solid transparent; padding: 1px 8px; min-width: 79px; min-height: 18px;
+}
+QWidget#bridgeControls QPushButton#modeChoice[arrange="true"]:checked { background: transparent; color: #fff; }
+QWidget#bridgeHeader QSpinBox,
+QWidget#bridgeControls QComboBox, QWidget#bridgeControls QLineEdit, QWidget#bridgeControls QSpinBox {
+    background: qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 #111,stop:1 #212121);
+    color: #f1f1f1; border: 1px solid #727272; border-top-color: #545454; border-radius: 4px;
+    padding: 0px 5px; font-size: 13px; min-height: 18px;
+}
+QWidget#bridgeHeader QSpinBox { font-size: 12px; }
+QWidget#bridgeControls QComboBox:disabled, QWidget#bridgeControls QSpinBox:disabled { color: #bebebe; }
+QWidget#bridgeControls QComboBox::drop-down { border: none; width: 19px; }
+QWidget#bridgeControls QComboBox::down-arrow { image: url("@ICONS@/bridge_down.svg"); width: 10px; height: 6px; }
+QWidget#trackViewport { background: #171717; }
+QFrame#blockingFieldsHeader { background: #e4e4e4; border-bottom: 1px solid #acacac; }
+QWidget#bridgeControls QFrame#blockingOptions {
+    background: #dedede; border: none; border-top: 1px solid #a6a6a6;
+}
+QWidget#bridgeControls QFrame#blockingOptions QLabel {
+    color: #171717; font-size: 11px; font-weight: bold;
+}
+QWidget#bridgeControls QFrame#blockingOptions QComboBox::drop-down { width: 13px; }
+QWidget#bridgeControls QFrame#blockingOptions QComboBox::down-arrow { width: 7px; height: 4px; }
+QWidget#bridgeControls QFrame#blockingFieldsHeader QLabel {
+    color: #171717; font-size: 11px; font-weight: bold;
+}
+QWidget#bridgeControls QFrame#rangeCard { border: none; background: transparent; }
+QWidget#blockingFields QFrame#rangeCard[activePoint="true"] {
+    background: qlineargradient(x1:0,y1:0,x2:1,y2:0,stop:0 #43b7df,stop:.016 #43b7df,stop:.017 #d7e6f2,stop:1 #d7e6f2);
+}
+QWidget#bridgeControls QFrame#rangeCard QLabel {
+    color: #181818; font-size: 12px; font-weight: bold;
+}
+QWidget#bridgeControls QFrame#rangeCard QSpinBox, QWidget#bridgeControls QFrame#rangeCard QLabel#rangeEnd,
+QWidget#bridgeControls QFrame#rangeCard QComboBox, QWidget#bridgeControls QFrame#blockingOptions QComboBox {
+    background: qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 #fff,stop:1 #ddd);
+    color: #101010; border: 1px solid #737373; padding: 0 2px; font-size: 12px;
+    font-weight: bold; min-height: 17px; max-height: 20px; border-radius: 4px;
+}
+QWidget#bridgeControls QFrame#rangeCard QComboBox::down-arrow,
+QWidget#bridgeControls QFrame#blockingOptions QComboBox::down-arrow { image: url("@ICONS@/bridge_down_dark.svg"); }
+QWidget#bridgeControls QFrame#rangeCard QComboBox QAbstractItemView,
+QWidget#bridgeControls QFrame#blockingOptions QComboBox QAbstractItemView {
+    background: #ededed; color: #151515; selection-background-color: #ffeb00; selection-color: #111;
+}
+QWidget#bridgeControls QFrame#rangeCard QSpinBox:disabled { color: #555; background: #cacaca; }
+QWidget#bridgeControls QFrame#rangeCard QSpinBox:focus { border-color: #177055; background: #fff; }
+QWidget#bridgeControls QFrame#rangeCard QLabel#rangeEnd { background: #cacaca; color: #404040; }
+QWidget#bridgeControls QFrame#rangeCard QLabel#rangeEnd[destinationConflict="true"] { border-color: #c84d46; }
+QWidget#bridgeControls QFrame#rangeCard QSpinBox[destinationConflict="true"] {
+    border-color: #c84d46; background: #fee9e7;
+}
+QWidget#bridgeControls QFrame#rangeCard QPushButton#deleteRange {
+    color: #111; background: transparent; border: none; font-size: 20px; padding: 0;
+}
+QWidget#bridgeControls QFrame#rangeCard QPushButton#deleteRange[glint="true"] {
+    color: white;
+}
+QWidget#bridgeControls QWidget#blockingFields QFrame#rangeCard QPushButton#deleteRange {
+    background: #ffe600;
+}
+QWidget#bridgeControls QFrame#rangeCard QPushButton#deleteRange:hover { background: #a73933; color: white; }
+QWidget#bridgeControls QWidget#blockingFields QFrame#rangeCard QPushButton#deleteRange:hover {
+    background: #a73933; color: white;
+}
+QWidget#bridgeControls QPushButton#rangeAction {
+    border-radius: 11px; color: #101010; background: qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 #fff,stop:1 #ccc);
+    min-height: 20px; padding: 1px 10px;
+}
+QWidget#bridgeControls QPushButton#rangeAction:disabled { color: #555; background: #aaa; }
+QFrame#resultStrip { min-height: 41px; }
+QFrame#resultStrip QLabel#rangeWarning { color: #ffbf15; font-size: 14px; }
+QFrame#resultStrip QPushButton { min-height: 22px; padding: 3px 12px; }
+QFrame#resultStrip QPushButton#bakeAction { background: #ffe600; border-radius: 15px; font-size: 16px; color: #111; min-height: 24px; }
+QFrame#resultStrip QPushButton#bakeAction:disabled { background: #888; color: #353535; }
+QWidget#bridgeControls QPushButton:enabled:hover, QWidget#bridgeControls QToolButton:enabled:hover,
+QWidget#bridgeHeader QPushButton:enabled:hover, QWidget#bridgeHeader QToolButton:hover,
+QFrame#resultStrip QPushButton:enabled:hover, QWidget#bridgeControls QSpinBox:focus,
+QWidget#bridgeControls QComboBox:focus, QWidget#bridgeControls QLineEdit:focus { border-color: #5bf3b2; }
+
+QScrollArea#connectionScroll QLabel,
+QScrollArea#connectionScroll QCheckBox,
+QScrollArea#connectionScroll QLineEdit,
+QScrollArea#connectionScroll QSpinBox,
+QScrollArea#connectionScroll QComboBox,
+QScrollArea#connectionScroll QComboBox QAbstractItemView,
+QScrollArea#connectionScroll QToolButton,
+QWidget#taskFolder QLabel,
+QWidget#taskFolder QLineEdit,
+QWidget#taskFolder QToolButton { font-size: 12px; }
+QScrollArea#connectionScroll QLabel#sectionHeading { font-size: 14px; }
