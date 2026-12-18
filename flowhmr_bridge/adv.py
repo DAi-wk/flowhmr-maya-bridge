@@ -252,8 +252,30 @@ def find_rigs():
     return rigs
 
 
-def animated_controls(namespace):
+def _keyed_on_layer(member, layer, base):
+    links = cmds.listConnections(member, s=True, d=False, plugs=True, connections=True,
+                                 skipConversionNodes=True) or []
+    for plug, source in zip(links[::2], links[1::2]):
+        node = source.split(".", 1)[0]
+        if cmds.nodeType(node).startswith("animCurveT"):
+            # Unlayered channels on the rig belong to BaseAnimation.
+            curves = [node] if base else []
+        elif "animBlendNodeBase" in (cmds.nodeType(node, inherited=True) or []):
+            curves = cmds.animLayer(layer, q=True, findCurveForPlug=plug) or []
+            if isinstance(curves, str):
+                curves = [curves]
+        else:
+            continue
+        if any(cmds.keyframe(curve, q=True, keyframeCount=True) for curve in curves):
+            return True
+    return False
+
+
+def animated_controls(namespace, target_layer=None):
     members = cmds.sets(namespace + "ControlSet", q=True) or []
+    if target_layer:
+        base = target_layer == cmds.animLayer(q=True, root=True)
+        return [c for c in members if _keyed_on_layer(c, target_layer, base)]
     animated = []
     for member in members:
         for source in cmds.listConnections(member, s=True, d=False, skipConversionNodes=True) or []:
@@ -281,7 +303,7 @@ def _sources(namespace):
     return keyed, sorted(set(blocked))
 
 
-def inspect_rig(main, overwrite=False):
+def inspect_rig(main, overwrite=False, target_layer=None):
     """Problems that block applying, and caveats worth showing, for one rig."""
     result = {"main": main, "namespace": "", "issues": [], "notes": [], "animated": []}
     nodes = cmds.ls(main)
@@ -299,12 +321,13 @@ def inspect_rig(main, overwrite=False):
     if missing:
         result["issues"].append(f"不是 AdvancedSkeleton 身體 rig，缺少 {', '.join(missing[:4])}")
         return result
-    result["animated"] = animated_controls(namespace)
+    result["animated"] = animated_controls(namespace, target_layer)
+    scope = f"動畫層「{target_layer}」" if target_layer else ""
     if result["animated"] and not overwrite:
         result["issues"].append(
-            f"有 {len(result['animated'])} 個控制器已經有動畫。請勾選「rig 已有動畫時也套用」。")
+            f"{scope}有 {len(result['animated'])} 個控制器已經有動畫。請勾選「rig 已有動畫時也套用」。")
     elif result["animated"]:
-        result["notes"].append(f"{len(result['animated'])} 個控制器已有動畫。")
+        result["notes"].append(f"{scope}{len(result['animated'])} 個控制器已有動畫。")
     for node in backups(namespace):
         result["notes"].append(f"場景中有舊版的覆蓋備份：{node}（可用「還原」按鈕找回）。")
     return result

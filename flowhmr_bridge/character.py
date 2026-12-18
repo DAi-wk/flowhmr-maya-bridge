@@ -283,8 +283,7 @@ def pole_points(namespace, joints, pole, start, mid, end, frames, precise=False)
         along = ((pm - ps) * line) / (line * line) if line.length() > 1e-6 else 0.0
         bend = pm - (ps + line * along)
         carried = (local * generic._rotation(m_start)).normal()
-        # Sparse poses can use the measured bend plane closer to extension.
-        # Keep the wider noise guard for continuous motion.
+        # Use the measured plane closer to extension on roll-corrected chains.
         low, span = (.002, .008) if precise else (.03, .07)
         weight = min(1.0, max(0.0, (bend.length() / length - low) / span)) if length > 1e-6 else 0.0
         direction = carried * (1.0 - weight) + (bend.normal() * weight if bend.length() > 1e-6 else carried * weight)
@@ -582,7 +581,7 @@ def apply(main, fbx=None, target_unit=None, log=print, on_connected=None, on_bak
           label=None, preview_source=None, z_only=False, z_only_knees=False, bake_settings=None,
           bake_mode="full", source_frame=None, destination_frame=None, staging=False, source_end=None,
           blocking_points=None, blocking_tangent="step", range_rows=None, source_fps=30.0, automatic_ranges=False,
-          photo_cards=None):
+          photo_cards=None, target_layer=None):
     """Bake the exported character motion ``fbx`` onto the ADV rig whose Main control is ``main``.
     The result goes on a new override animation layer. Returns a summary dict; the connection
     check (rig joints vs exported joints with the constraints live, before the bake) is in
@@ -632,7 +631,7 @@ def apply(main, fbx=None, target_unit=None, log=print, on_connected=None, on_bak
         if not math.isfinite(destination_frame) or abs(destination_frame - round(destination_frame)) > 1e-5:
             raise ApplyError("請把 Maya 時間軸移到整數幀。")
         destination_frame = round(destination_frame)
-    rig = adv.inspect_rig(main, overwrite=overwrite)
+    rig = adv.inspect_rig(main, overwrite=overwrite, target_layer=target_layer)
     if rig["issues"]:
         raise ApplyError(" ".join(rig["issues"]))
     namespace = rig["namespace"]
@@ -659,7 +658,8 @@ def apply(main, fbx=None, target_unit=None, log=print, on_connected=None, on_bak
                 weights[region] = 0
     hinged = [region for region, on in settings["z_only"].items() if on and weights[region] < 10]
     extra_weights, biases, twist_groups, rolls = {}, {}, {}, {}
-    fit_poses = raw and bake_mode in ("blocking", "single") and cmds.currentUnit(q=True, angle=True) == "deg"
+    fit_full = bake_mode == "full" and any(weights.values())
+    fit_poses = raw and (fit_full or bake_mode in ("blocking", "single")) and cmds.currentUnit(q=True, angle=True) == "deg"
     fit_weights = weights.copy()
     if output:
         for region in fit_weights:
@@ -817,7 +817,7 @@ def apply(main, fbx=None, target_unit=None, log=print, on_connected=None, on_bak
         checks = sorted(set(sources)) if bake_mode == "blocking" else _check_frames(start, end)
         # The pole rest data is read from the rig, so before anything is constrained.
         pole_data = [(pole, pole_points(namespace, joints, pole, a, b, c, frames,
-                                        precise=fit_poses and b.startswith("Knee_") and b in rolls))
+                                        precise=fit_poses and (fit_full or b.startswith("Knee_")) and b in rolls))
                      for pole, a, b, c in poles]
         constraints, kinds, skipped, plugs = connect(namespace, joints, found + ik_ends)
         if cards:
@@ -875,7 +875,7 @@ def apply(main, fbx=None, target_unit=None, log=print, on_connected=None, on_bak
             bases = {p: cmds.getAttr(p) for p, _ in rolls.values()}
             bases.update({p: 0. for group in spine_offsets.values() for p in group})
             fitted = pose_fit.refine(namespace, joints, spine if fit_weights["spine"] else None,
-                                     spine_offsets, rolls, frames, checks, spine_curves, plugs, log)
+                                     spine_offsets, rolls, frames, frames if fit_full else checks, spine_curves, plugs, log)
             pose_bases.update({p: bases[p] for p in fitted})
             plugs += fitted
         holds.update({p: value for p, value in previous_fit.items() if p not in fitted})

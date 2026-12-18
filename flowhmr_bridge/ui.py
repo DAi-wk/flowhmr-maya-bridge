@@ -421,12 +421,13 @@ class _ConnectionStatus(QtWidgets.QLabel):
         self._pulse.valueChanged.connect(self._glow.pulse)
         self._offline = False
 
-    def set_connection(self, connected_text=None):
+    def set_connection(self, connected_text=None, *, invalid_root=False):
         if connected_text:
             self._offline = False
             self._pulse.stop()
             self._glow.setEnabled(False)
-            self.setText(f"<span style='color:#52f2b3'>● {connected_text}</span>")
+            color = "#ffab40" if invalid_root else "#52f2b3"
+            self.setText(f"<span style='color:{color}'>● {connected_text}</span>")
         elif not self._offline:
             self._offline = True
             self._glow.setEnabled(True)
@@ -1670,7 +1671,9 @@ class BridgePanel(MayaQWidgetDockableMixin, QtWidgets.QWidget):
         browse.clicked.connect(self._browse_root)
         root_row.addWidget(self.root_edit, 1)
         root_row.addWidget(browse)
-        folder_form.addRow(_field_label("FlowHMR 資料夾"), root_row)
+        self.root_label = _field_label("FlowHMR 資料夾")
+        folder_form.addRow(self.root_label, root_row)
+        self._check_root()
         jobs.addWidget(task_folder)
         connection_form = _connection_form()
         left.addLayout(connection_form)
@@ -2140,7 +2143,29 @@ class BridgePanel(MayaQWidgetDockableMixin, QtWidgets.QWidget):
         return Path(text) if text else None
 
     # ------------------------------------------------------------------ FlowHMR
+    def _check_root(self):
+        text = self.root_edit.text().strip()
+        required = ("runtime/python.exe", "tools/web/server.py")
+        try:
+            missing = [name for name in required if not text or not (Path(text) / name).is_file()]
+        except (OSError, ValueError):
+            missing = required
+        invalid = bool(missing)
+        if self.root_edit.property("invalidRoot") != invalid:
+            self.root_edit.setProperty("invalidRoot", invalid)
+            self.root_edit.setStyleSheet("QLineEdit {border:1px solid #ff4242;}" if invalid else "")
+            self.root_label.setStyleSheet("color:#ffab40;" if invalid else "")
+            self.root_label.setText("資料夾路徑錯誤" if invalid else "FlowHMR 資料夾")
+        hint = ("請選擇 FlowHMR 安裝資料夾。缺少 " + "、".join(missing)) if invalid else ""
+        self.root_edit.setToolTip(hint)
+        self.root_label.setToolTip(hint)
+        if self.connected:
+            detail = "資料夾路徑錯誤" if invalid else self.client.base_url
+            self.status.set_connection(f"FlowHMR已連線（{detail}）", invalid_root=invalid)
+        return hint
+
     def _root_changed(self):
+        self._check_root()
         root = self.root_edit.text().strip()
         if root and root != str(self.client.root):
             cmds.optionVar(sv=(OPTION_ROOT, root))
@@ -2219,6 +2244,7 @@ class BridgePanel(MayaQWidgetDockableMixin, QtWidgets.QWidget):
         self._report_poll = False
         was = self.connected
         self.connected = ok
+        root_hint = self._check_root()
         if not ok:
             self.status.set_connection()
             hint = ("請確認 FlowHMR 在這個埠號執行，或把「埠號」改回「自動」。" if client.fixed_port else
@@ -2231,8 +2257,8 @@ class BridgePanel(MayaQWidgetDockableMixin, QtWidgets.QWidget):
             self._set_jobs([])
             return
         connection = f"FlowHMR已連線（{client.base_url}）"
-        self.status.set_connection(connection)
-        self.status.setToolTip(f"FlowHMR {client.version()} · {client.base_url}")
+        self.status.setToolTip(f"{client.base_url}\n{root_hint}" if root_hint else
+                               f"FlowHMR {client.version()} · {client.base_url}")
         if not was:
             self.log(connection + "。")
         self._set_jobs(data)
@@ -2367,9 +2393,20 @@ class BridgePanel(MayaQWidgetDockableMixin, QtWidgets.QWidget):
 
         mapping_ui.show_editor(path=path, namespace=namespace, on_saved=on_saved)
 
+    def enterEvent(self, event):
+        super().enterEvent(event)
+        # Keys may have been added or removed without changing the layer selection.
+        if not self._busy and self.mode() in ("raw", "character") and not self._use_marked_layer():
+            self._update_state()
+
     def _sync_clock(self):
         if self._busy:
             return
+        if self.mode() in ("raw", "character") and not self._use_marked_layer():
+            selection = selected_layer.selected_names()
+            if selection != getattr(self, "_checked_layers", None):
+                self._checked_layers = selection
+                self._update_state()
         editor = self.ranges if self.ranges.isVisible() else self.blocking
         if not editor.isVisible():
             return
@@ -2440,7 +2477,15 @@ class BridgePanel(MayaQWidgetDockableMixin, QtWidgets.QWidget):
                 notes.append("場景中找不到 AdvancedSkeleton rig。其他 rig 請改用「自訂對應」。")
                 blocked = True
             else:
-                rig = adv.inspect_rig(main, overwrite=overwrite)
+                target_layer = None
+                if self.mode() in ("raw", "character") and not self._use_marked_layer():
+                    self._checked_layers = selected_layer.selected_names()
+                    if len(self._checked_layers) == 1:
+                        target_layer = self._checked_layers[0]
+                    else:
+                        notes.append("請在 Maya 的動畫層編輯器選取一個要寫入的動畫層。")
+                        blocked = True
+                rig = adv.inspect_rig(main, overwrite=overwrite, target_layer=target_layer)
                 notes += rig["issues"] + rig["notes"]
                 blocked = blocked or bool(rig["issues"])
                 namespace = rig["namespace"] if cmds.objExists(main) else None
@@ -2803,10 +2848,12 @@ class BridgePanel(MayaQWidgetDockableMixin, QtWidgets.QWidget):
             QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
             QtWidgets.QApplication.processEvents()
             try:
+                target_layer = None
                 if target["layer_id"] is None:
                     self.log("建立新的 FlowHMR 標記動畫層")
                 else:
-                    self.log(f"目標動畫層 {selected_layer.destination(target['layer_id'])}")
+                    target_layer = selected_layer.destination(target["layer_id"])
+                    self.log(f"目標動畫層 {target_layer}")
                 timeline = timing_mod.Timing()
                 overwrite = target["overwrite"]
                 if target["mode"] == "custom":
@@ -2820,11 +2867,11 @@ class BridgePanel(MayaQWidgetDockableMixin, QtWidgets.QWidget):
                 elif target["mode"] == "character":
                     result = character.apply(target["main"], data, target_unit=unit, log=self.log,
                                              overwrite=overwrite, staging=True, label=target["label"],
-                                             bake_settings=target["bake_settings"], **target["sample"])
+                                             target_layer=target_layer, bake_settings=target["bake_settings"], **target["sample"])
                 elif target["mode"] == "raw":
                     result = character.apply(target["main"], preview_source=data, target_unit=unit, log=self.log,
                                              overwrite=overwrite, staging=True, label=target["label"],
-                                             bake_settings=target["bake_settings"], **target["sample"])
+                                             target_layer=target_layer, bake_settings=target["bake_settings"], **target["sample"])
                 else:
                     result = adv.apply(target["main"], data, target_unit=unit, log=self.log,
                                        overwrite=overwrite, staging=True, label=target["label"])

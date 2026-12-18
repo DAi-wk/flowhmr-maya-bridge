@@ -13,8 +13,12 @@ from .adv import ApplyError
 _GUARD_OFFSETS = {"current": (), "previous": (-1,), "next": (1,), "both": (-1, 1)}
 
 
+def selected_names():
+    return tuple(n for n in cmds.ls(type="animLayer") or [] if cmds.animLayer(n, q=True, selected=True))
+
+
 def selected_id():
-    selected = [n for n in cmds.ls(type="animLayer") if cmds.animLayer(n, q=True, selected=True)]
+    selected = selected_names()
     if len(selected) != 1:
         raise ApplyError("請在 Maya 的動畫層編輯器選取一個要寫入的動畫層。")
     uid = cmds.ls(selected[0], uuid=True)[0]
